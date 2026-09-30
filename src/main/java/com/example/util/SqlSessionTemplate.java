@@ -25,15 +25,23 @@ public final class SqlSessionTemplate {
         }
     }
 
-    /** 程序化事务：手动提交；action 抛 RuntimeException 时回滚并重抛。 */
+    /**
+     * 程序化事务：action 全部执行成功则 commit，否则 rollback，异常原样向上传播。
+     * 用 try/finally + 成功标记而非 catch/rethrow，避免捕获并重抛 RuntimeException
+     * （重抛字面 RuntimeException 是 SpotBugs THROWS 反模式，且异常类型可原样保留给调用方）。
+     */
     public static void executeInTransaction(Consumer<SqlSession> action) {
         try (SqlSession session = SqlSessionFactoryUtil.getSqlSessionFactory().openSession(false)) {
+            boolean completed = false;
             try {
                 action.accept(session);
-                session.commit();
-            } catch (RuntimeException e) {
-                session.rollback();
-                throw e;
+                completed = true;
+            } finally {
+                if (completed) {
+                    session.commit();
+                } else {
+                    session.rollback();
+                }
             }
         }
     }

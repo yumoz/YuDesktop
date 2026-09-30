@@ -11,6 +11,8 @@
 
     <typeHandlers>
         <typeHandler handler="com.example.typehandler.UserTypeTypeHandler" javaType="com.example.entity.UserType"/>
+        <!-- 金额全局换算：BigDecimal(元) <-> INTEGER(分)，见 CentsTypeHandler 注释 -->
+        <typeHandler handler="com.example.typehandler.CentsTypeHandler" javaType="java.math.BigDecimal"/>
     </typeHandlers>
 
     <plugins>

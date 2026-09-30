@@ -71,4 +71,37 @@ public class UserMapperTest {
             }
         }
     }
+
+    @Test
+    public void selectUserWithOrders_shouldReturnNestedOrders() {
+        User user = userMapper.selectUserWithOrders(1);
+        assertNotNull(user);
+        assertEquals("zhangsan", user.getUsername());
+        // <collection> LEFT JOIN：种子数据 zhangsan 有 A1001/A1002 两笔订单
+        assertNotNull(user.getOrders());
+        assertEquals(2, user.getOrders().size());
+        assertEquals("A1001", user.getOrders().get(0).getOrderNo());
+        assertEquals("A1002", user.getOrders().get(1).getOrderNo());
+    }
+
+    @Test
+    public void selectUserWithOrders_shouldReturnEmptyCollectionWhenNoOrders() {
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        User plain = new User("noorder_" + suffix, "pass123", suffix + "@example.com");
+        userMapper.insertUser(plain);
+        try {
+            User user = userMapper.selectUserWithOrders(plain.getId());
+            assertNotNull(user);
+            // LEFT JOIN 无订单行：collection 为空集合或不初始化（取决于 MyBatis 对
+            // 全 NULL 子行的处理），两者都是"无订单"的合法表示
+            assertTrue(user.getOrders() == null || user.getOrders().isEmpty());
+        } finally {
+            userMapper.deleteById(plain.getId());
+        }
+    }
+
+    @Test
+    public void selectUserWithOrders_shouldReturnNullWhenUserNotExists() {
+        assertNull(userMapper.selectUserWithOrders(999));
+    }
 }

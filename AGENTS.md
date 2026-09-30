@@ -2,42 +2,51 @@
 
 ## Project
 
-Single-module Maven project (Java 24, MyBatis 3.5.13, SQLite, HikariCP 5.x, PageHelper 5.3.3, JUnit 4, Mockito 5). A learning demo covering MyBatis interview topics: dynamic SQL, `#{}` vs `${}`, programmatic transactions, first/second-level cache, one-to-many mapping, pagination (manual + PageHelper), plugin/interceptor, custom TypeHandler, connection pool.
+Single-module Maven project (Java 24 target, dev box runs JDK 25; MyBatis 3.5.13, SQLite, HikariCP 5.x, PageHelper 5.3.3, JUnit 4, Mockito 5). A learning demo covering MyBatis interview topics: dynamic SQL, `#{}` vs `${}`, programmatic transactions, first/second-level cache, one-to-many mapping, pagination (manual + PageHelper), plugin/interceptor, custom TypeHandler, connection pool.
 
-> **Runtime note:** pom targets Java 24, but the dev box runs JDK 25. Keep `mockito-core` recent (≥5.23) — older versions bundle a byte-buddy that can't instrument JDK 25 class files.
+> **Runtime note:** tests run on JDK 25 against Java 24 bytecode. Two things must hold for Mockito:
+> 1. `mockito-core` ≥ 5.23 (older byte-buddy can't instrument JDK 25 class files);
+> 2. keep `src/test/resources/mockito-extensions/org.mockito.plugins.MockMaker` = `mock-maker-subclass` — without it, inline maker needs byte-buddy agent self-attach which fails on Windows/JDK 25 ("Could not self-attach to current VM"). The subclass maker cannot mock final classes (e.g. `org.apache.ibatis.mapping.MappedStatement`) — pass `null` placeholders instead (see `CreateTimeInterceptorTest`). Byte-buddy "self-attaching"/"dynamic agent" warnings in test output are expected noise, tests still pass.
 
 ## Entry point
 
-**`com.example.MyBatisDemo`** — the demo runner. Uses `UserService` (not raw mappers). `mvn exec:java` opens an interactive console menu that reads from stdin — it blocks waiting for input in a non-interactive shell.
+**`com.example.MyBatisDemo`** — the demo runner. Uses `UserService` (not raw mappers). `mvn exec:java` opens an interactive console menu that reads from stdin — it blocks waiting for input in a non-interactive shell. Invalid numeric input re-prompts via `readInt(...)` (never crashes).
 
 ## Commands
 
 ```bash
 mvn clean compile                                   # build
 mvn exec:java                                       # run (interactive menu, blocks on stdin)
-mvn test                                            # all tests
+mvn test                                            # all tests (41)
 mvn test -Dtest=UserMapperTest                      # single test class
-mvn verify                                          # test + checkstyle + spotbugs
+mvn verify                                          # THE gate: tests + checkstyle + spotbugs + jacoco report (all blocking)
 mvn checkstyle:check                                # code style only
-mvn spotbugs:check                                  # static analysis only
+mvn spotbugs:check                                  # static analysis only (pom pins threshold=Low)
 mvn mybatis-generator:generate                      # regenerate entity/mapper from DB
+./mvnw (mvnw.cmd on Windows)                        # Maven wrapper — pins Maven 3.9.11, prefer it in CI-like contexts
 ```
+
+> **PowerShell quoting:** an unquoted `-D` argument whose key contains a dot gets split at the dot (`-Dfoo.bar=1` → Maven sees `.bar=1` → "Unknown lifecycle phase"). Quote it: `'-Dfoo.bar=1'`. Dot-less keys (`-Dtest=X`) are fine unquoted.
+>
+> **PowerShell exit codes:** `mvn ... 2>&1 | Select-Object` masks `$LASTEXITCODE` (pipe reports 1 even on BUILD SUCCESS). Verify with `mvn -B verify *> log; $LASTEXITCODE`.
 
 ## Database
 
-SQLite — no server needed. **DB URL is configurable** via the system property `app.db.url` (default `jdbc:sqlite:yujavalab.db`). `SqlSessionFactoryUtil` injects it into the `${app.db.url}` placeholder in `mybatis-config.xml` at build time, so it must stay consistent with `DatabaseInit.DEFAULT_DB_URL`.
+SQLite — no server needed. **DB URL is configurable** via the system property `app.db.url` (default `jdbc:sqlite:yujavalab.db`). `SqlSessionFactoryUtil` injects it into the `${app.db.url}` placeholder in `mybatis-config.xml`, so it must stay consistent with `DatabaseInit.DEFAULT_DB_URL`.
 
-**DB is reset on every run/test.** `DatabaseInit.init()` executes `src/main/resources/db/init.sql` (classpath `/db/init.sql`), which `DROP TABLE IF EXISTS user`, recreates it, and seeds `zhangsan`/`lisi`. Do not expect state to persist between runs.
+**DB is reset on every run/test.** `DatabaseInit.init()` runs `src/main/resources/db/init.sql` through MyBatis `ScriptRunner` (comment/quote-aware statement splitting — never split SQL by hand with `split(";")`), which drops/recreates tables and seeds `zhangsan`/`lisi`. Do not expect state to persist between runs.
+
+**Money is stored as INTEGER cents** (SQLite REAL is IEEE double — arithmetic drifts). `account.balance` holds cents; Java side stays `BigDecimal` 元 via the globally-registered `CentsTypeHandler` (see Conventions). `orders.amount` is still REAL + `Order.amount: Double` (out of scope — don't mix the two conventions).
 
 **Test isolation:** surefire pins the test JVM to `jdbc:sqlite:target/test.db` (via `systemPropertyVariables` in `pom.xml`), so tests never touch the dev `yujavalab.db`; `mvn clean` removes it.
 
-Schema (from `init.sql`): `user` (`id`, `username`, `password`, `email`, `user_type`, `create_time`), `orders` (`id`, `user_id`, `order_no`, `amount`, `create_time`, seeded 3 rows), `account` (`id`, `account_no`, `name`, `balance`, seeded 2 rows). `data/users.csv` is a sample input for the demo's batch-import menu option. Tests depend on seed balances (1000/500); `AccountServiceTest` rebuilds the DB in `@Before` per case and is **not** order-sensitive anymore.
+Schema (from `init.sql`): `user` (`id`, `username`, `password`, `email`, `user_type`, `create_time`), `orders` (`id`, `user_id`, `order_no`, `amount` REAL, seeded 3 rows), `account` (`id`, `account_no`, `name`, `balance` INTEGER 分, seeded `100000`/`50000` = 1000.00/500.00 元). `data/users.csv` is a sample input for the demo's batch-import menu option. Tests depend on seed balances (1000.00/500.00); `AccountServiceTest`/`AccountMapperTest` rebuild the DB in `@Before` per case and are **not** order-sensitive.
 
 ## Architecture
 
 ```
 src/main/java/com/example/
-├── MyBatisDemo.java              # entry point
+├── MyBatisDemo.java              # entry point (menu loop + readInt input helper)
 ├── entity/                       # User, UserType(enum), UserQuery, Order, Account(BigDecimal balance)
 ├── mapper/
 │   ├── UserMapper.java/xml       # CRUD + dynamic SQL + pagination + user-with-orders
@@ -49,44 +58,63 @@ src/main/java/com/example/
 │   └── AccountService.java/impl  # transfer(): programmatic transaction, BizException
 ├── exception/BizException.java   # business exception (insufficient balance, bad params, ...)
 ├── interceptor/CreateTimeInterceptor.java  # auto-fills createTime on insert
-├── typehandler/UserTypeTypeHandler.java    # enum <-> int code
+├── typehandler/
+│   ├── UserTypeTypeHandler.java  # enum <-> int code (global)
+│   └── CentsTypeHandler.java     # BigDecimal 元 <-> INTEGER 分 (global, money)
 ├── datasource/HikariDataSourceFactory.java # MyBatis DataSourceFactory for HikariCP
 └── util/
     ├── SqlSessionFactoryUtil.java # SqlSessionFactory singleton (DCL, injects app.db.url)
     ├── SqlSessionTemplate.java    # session lifecycle template (auto-commit / programmatic tx)
-    └── DatabaseInit.java         # SQLite schema initializer
+    └── DatabaseInit.java         # SQLite schema initializer (ScriptRunner)
 ```
 
-Config lives in `src/main/resources/`: `mybatis-config.xml` (HikariCP datasource via `com.example.datasource.HikariDataSourceFactory`, `logImpl=SLF4J`, registers all 3 mappers, global TypeHandler + PageHelper + CreateTimeInterceptor plugins), `logback.xml` (`org.apache.ibatis` at DEBUG to see dynamic SQL / pagination rewrite / cache hits), `db/init.sql`, `generator/generatorConfig.xml`. Docs: `docs/mybatis-internals.md` (MyBatis internals interview notes), `docs/spring-integration-guide.md` (how to evolve to Spring-managed), `docs/superpowers/specs|plans/` (design + implementation plan).
+Config lives in `src/main/resources/`: `mybatis-config.xml` (HikariCP datasource via `com.example.datasource.HikariDataSourceFactory`, `logImpl=SLF4J`, registers all 3 mappers, global TypeHandlers + PageHelper + CreateTimeInterceptor plugins), `logback.xml` (`org.apache.ibatis` at DEBUG to see dynamic SQL / pagination rewrite / cache hits), `db/init.sql`, `generator/generatorConfig.xml`. Docs: `docs/mybatis-internals.md`, `docs/spring-integration-guide.md`, `docs/superpowers/specs|plans/`.
 
 ## Conventions
 
 - **No Lombok** — getters/setters are handwritten.
-- **Session lifecycle via `SqlSessionTemplate`** (`com.example.util.SqlSessionTemplate`): `execute(...)` for auto-commit (`openSession(true)`), `executeInTransaction(...)` for programmatic tx (`openSession(false)` + commit/rollback). Exception: none — `AccountServiceImpl.transfer()` uses `SqlSessionTemplate.executeInTransaction`.
+- **Session lifecycle via `SqlSessionTemplate`**: `execute(...)` for auto-commit (`openSession(true)`), `executeInTransaction(...)` for programmatic tx (`openSession(false)` + try/finally success-flag commit/rollback — no catch/rethrow, exceptions propagate with original type).
 - Mapper XML `namespace` must match interface FQN (`com.example.mapper.UserMapper`).
 - `create_time` → `createTime` via explicit `<resultMap>` (no `mapUnderscoreToCamelCase`).
 - `insertUser`/`insertBatch`/`insertOrder` use `useGeneratedKeys="true" keyProperty="id"`.
 - **Logging** via SLF4J + Logback (`com.example` at DEBUG, `org.apache.ibatis` at DEBUG, `org.mybatis` at INFO).
+- **Money (cents convention):** `account.balance` is INTEGER 分 in DB, `BigDecimal` 元 in Java; conversion is global via `CentsTypeHandler` — any new money column must be INTEGER 分 too. Never do balance arithmetic in application code — use `AccountMapper.debit`/`credit`. `transfer()` rejects scale > 2 with `BizException` before SQL. Compare balances with `compareTo`, never `equals` (scale differs).
 - `UserType` enum ↔ DB int via global `UserTypeTypeHandler`; add a `user_type` column reference to any new user SQL.
 - `CreateTimeInterceptor` auto-fills `createTime` on any insert (no need to set it manually).
-- `UserMapper.xml` enables second-level cache (`<cache readOnly="true"/>`); entity must stay non-Serializable-friendly, do NOT add `readOnly="false"`. Cache behavior is covered by `CacheTest`.
+- `UserMapper.xml` enables second-level cache (`<cache eviction="LRU" flushInterval="60000" size="512" readOnly="true"/>`); `User` is NOT `Serializable` — that's correct because readOnly=true returns live references; flipping to `readOnly="false"` would require Serializable entities. Cache behavior covered by `CacheTest`.
 - `${orderBy}` in `selectByConditionOrdered` **must** be validated by the service whitelist (`UserServiceImpl.ORDER_BY_WHITELIST`) — never pass user input into `${}` directly.
-- `Account.balance` is `BigDecimal` — compare with `compareTo`, never `equals` (scale differs).
-- `AccountMapper.debit`/`credit` are **atomic SQL updates** (`balance = balance ± #{amount} WHERE id = #{id} AND balance >= #{amount}`) — the read-then-write pattern is forbidden for balance changes; `transfer()` checks the affected row count for concurrency protection.
+- `AccountMapper.debit`/`credit` are **atomic SQL updates** (`balance = balance ± #{amount} WHERE id = #{id} AND balance >= #{amount}`) — the read-then-write pattern is forbidden for balance changes; `transfer()` checks the affected row count for concurrency protection (the `rows == 0` branch is a defensive backstop — unreachable in single-transaction SQLite, mechanism is tested at mapper level).
 - Business rule violations throw `com.example.exception.BizException` (extends `RuntimeException`).
+- Don't throw literal `RuntimeException` in util code — use specific types (`IllegalStateException` for init/factory failures); SpotBugs `THROWS` flags athrow of exactly `java.lang.RuntimeException`.
 
 ## Tests
 
-`src/test/java/com/example/` — `UserMapperTest`, `OrderMapperTest`, `CacheTest` (mapper-level, second-level cache hit/evict) and `UserServiceTest`, `AccountServiceTest` (service-level; `AccountServiceTest` rebuilds the DB in `@Before` per case — **not order-sensitive**), plus Mockito unit tests `UserTypeTypeHandlerTest`/`CreateTimeInterceptorTest`. All DB-backed tests call `DatabaseInit.init()` and **depend on the seed data** (`selectById(1)` must return `zhangsan`). Editing `init.sql`'s seed rows or the `DROP`/`INSERT` statements will break them.
+`src/test/java/com/example/` — 41 tests, all DB-backed tests call `DatabaseInit.init()` and **depend on the seed data** (`selectById(1)` must return `zhangsan`; accounts 1000.00/500.00). Editing `init.sql`'s seed rows or `DROP`/`INSERT` statements will break them.
+
+- Mapper: `UserMapperTest` (CRUD + `selectUserWithOrders` one-to-many ×3), `OrderMapperTest`, `AccountMapperTest` (atomic debit/credit incl. **0-rows insufficient-balance**), `CacheTest` (L1 hit within session + L2 hit/evict; L1 test clears L2 before/after to prove the hit source).
+- Service: `UserServiceTest` (dynamic SQL, whitelist reject + **sort happy path**, pagination), `AccountServiceTest` (transfer success/rollback/validation + **sub-cent reject** + **concurrent conservation invariant** — tolerates `PersistenceException` from SQLITE_BUSY, only asserts total conserved & no negative balances).
+- Unit (Mockito): `UserTypeTypeHandlerTest`, `CentsTypeHandlerTest` (cents↔yuan + sub-cent `longValueExact` rejection), `CreateTimeInterceptorTest`.
+- `AccountServiceTestHelper.assertBalance(...)` uses `compareTo` (SQLite REAL→BigDecimal scale drift). Helper lives in the `service` test package but is reusable from mapper tests.
 
 ## Code quality
 
-`mvn verify` runs Checkstyle (`checkstyle.xml` at root) and SpotBugs (exclusions in `config/spotbugs-exclude.xml`). Both are configured `failsOnError=false` (checkstyle severity `warning`) — **failures are warnings only, non-blocking**.
+`mvn verify` runs all three gates and **they block the build** (a red gate is a real failure, not a warning):
+
+- Checkstyle (`checkstyle.xml`): `severity=warning` + pom `violationSeverity=warning`, `failsOnError=true` → any violation fails. `IllegalCatch` forbids `Error/Exception/RuntimeException/Throwable` — catch specific types instead.
+- SpotBugs (`config/spotbugs-exclude.xml` excludes `EI_EXPOSE_REP*`): pom `failOnError=true`, **`threshold=Low`** — deliberately lowered; this project's findings are priority 3 (REC/THROWS/DM) and the default Medium threshold would hide them, making the gate decorative.
+- JaCoCo 0.8.15: report only (no threshold — no baseline), output at `target/site/jacoco/index.html`.
+
+If the gate goes red, fix the code — don't loosen config to get green.
 
 ## CI
 
-`.github/workflows/maven.yml` — JDK 24 (temurin, Maven cache) + `mvn -B verify` on ubuntu-latest. No database service needed (SQLite is embedded; tests use `target/test.db`). Triggers on `main` push/PR. This replaced the old stale MySQL-based workflow.
+`.github/workflows/maven.yml` — JDK 24 (temurin, Maven cache) + `mvn -B verify` on ubuntu-latest, triggers on **`master`** (was `main` while the repo branch is `master`, so Maven CI silently never ran — fixed). `codeql.yml` also targets `master`. No database service needed (SQLite embedded; tests use `target/test.db`).
 
 ## MyBatis Generator
 
 Config: `src/main/resources/generator/generatorConfig.xml`. Run `mvn mybatis-generator:generate` after DB is created. `overwrite=false` — won't overwrite existing hand-written files.
+
+## Other instruction sources
+
+- `PROJECT_MEMORY.md` — session work log + lessons learned (auto-maintained by the dsh-memoir plugin, injected into system prompt); check it before repeating known mistakes.
+- Git remote is named **`YuJavaLab`** (not `origin`); default branch `master`.

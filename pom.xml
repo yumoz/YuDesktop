@@ -104,6 +104,29 @@
                 </configuration>
             </plugin>
 
+            <!-- 测试覆盖率：mvn verify 后报告在 target/site/jacoco/index.html。
+                 只出报告不设阈值（无基线，阈值会误伤）；0.8.15 支持 Java 24 class 文件 -->
+            <plugin>
+                <groupId>org.jacoco</groupId>
+                <artifactId>jacoco-maven-plugin</artifactId>
+                <version>0.8.15</version>
+                <executions>
+                    <execution>
+                        <id>prepare-agent</id>
+                        <goals>
+                            <goal>prepare-agent</goal>
+                        </goals>
+                    </execution>
+                    <execution>
+                        <id>report</id>
+                        <phase>verify</phase>
+                        <goals>
+                            <goal>report</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+
             <!-- 代码规范检查 -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -112,7 +135,10 @@
                 <configuration>
                     <configLocation>checkstyle.xml</configLocation>
                     <consoleOutput>true</consoleOutput>
-                    <failsOnError>false</failsOnError>
+                    <!-- 质量门：工具出错或存在违规（checkstyle.xml severity=warning）都阻断构建 -->
+                    <failsOnError>true</failsOnError>
+                    <failOnViolation>true</failOnViolation>
+                    <violationSeverity>warning</violationSeverity>
                 </configuration>
                 <executions>
                     <execution>
@@ -131,7 +157,11 @@
                 <version>${spotbugs.version}</version>
                 <configuration>
                     <excludeFilterFile>config/spotbugs-exclude.xml</excludeFilterFile>
-                    <failOnError>false</failOnError>
+                    <!-- 质量门：检出缺陷即阻断构建。
+                         threshold=Low：本项目问题多为 priority 3（如 REC/THROWS），
+                         默认 Medium 下不可见，门会形同虚设 -->
+                    <failOnError>true</failOnError>
+                    <threshold>Low</threshold>
                 </configuration>
                 <executions>
                     <execution>

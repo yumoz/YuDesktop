@@ -29,7 +29,7 @@ public class SqlSessionFactoryUtil {
                     try (InputStream inputStream = Resources.getResourceAsStream("mybatis-config.xml")) {
                         sqlSessionFactory = new SqlSessionFactoryBuilder().build(inputStream, props);
                     } catch (IOException e) {
-                        throw new RuntimeException("Failed to build SqlSessionFactory", e);
+                        throw new IllegalStateException("Failed to build SqlSessionFactory", e);
                     }
                 }
             }

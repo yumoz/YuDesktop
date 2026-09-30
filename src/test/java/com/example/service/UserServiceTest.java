@@ -73,6 +73,19 @@ public class UserServiceTest {
     }
 
     @Test
+    public void selectByConditionOrdered_shouldSortByWhitelistedColumn() {
+        UserQuery query = new UserQuery();
+        query.setOrderBy("username");
+        List<User> users = userService.selectByConditionOrdered(query);
+        assertFalse(users.isEmpty());
+        // ${orderBy} 由 Service 白名单校验后拼进 ORDER BY —— 合法列名必须真实生效
+        for (int i = 1; i < users.size(); i++) {
+            assertTrue("结果应按 username 升序排列",
+                    users.get(i - 1).getUsername().compareTo(users.get(i).getUsername()) <= 0);
+        }
+    }
+
+    @Test
     public void updateSelective_shouldOnlyUpdateProvidedFields() {
         User target = userService.selectById(1);
         target.setEmail("updated@test.com");

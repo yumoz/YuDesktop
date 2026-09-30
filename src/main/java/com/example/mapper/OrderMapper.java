@@ -11,4 +11,6 @@ public interface OrderMapper {
     Order selectById(@Param("id") Integer id);
 
     int insertOrder(Order order);
+
+    int deleteById(@Param("id") Integer id);
 }

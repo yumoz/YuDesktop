@@ -20,6 +20,11 @@ public class AccountServiceImpl implements AccountService {
         if (amount == null || amount.signum() <= 0) {
             throw new BizException("转账金额必须为正数");
         }
+        // 金额以"分"为整数存储，超过 2 位小数会被 CentsTypeHandler 的 longValueExact
+        // 抛 ArithmeticException——这里先转成业务异常，避免向调用方泄漏技术异常
+        if (amount.stripTrailingZeros().scale() > 2) {
+            throw new BizException("金额最多两位小数");
+        }
         SqlSessionTemplate.executeInTransaction(session -> {
             AccountMapper mapper = session.getMapper(AccountMapper.class);
 

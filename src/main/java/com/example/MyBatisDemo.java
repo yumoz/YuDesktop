@@ -24,6 +24,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Scanner;
 
 public class MyBatisDemo {
@@ -60,17 +61,12 @@ public class MyBatisDemo {
                     users.forEach(u -> System.out.println("  " + u));
                     break;
                 case "2":
-                    System.out.print("请输入用户 ID：");
-                    try {
-                        int id = Integer.parseInt(scanner.nextLine().trim());
-                        User user = userService.selectById(id);
-                        if (user != null) {
-                            System.out.println("查询结果：" + user);
-                        } else {
-                            System.out.println("未找到 ID=" + id + " 的用户");
-                        }
-                    } catch (NumberFormatException e) {
-                        System.out.println("请输入有效的数字 ID");
+                    int id = readInt(scanner, "请输入用户 ID：");
+                    User user = userService.selectById(id);
+                    if (user != null) {
+                        System.out.println("查询结果：" + user);
+                    } else {
+                        System.out.println("未找到 ID=" + id + " 的用户");
                     }
                     break;
                 case "3":
@@ -99,6 +95,22 @@ public class MyBatisDemo {
                     return;
                 default:
                     System.out.println("无效选项，请重新输入");
+            }
+        }
+    }
+
+    /**
+     * 读取一个整数。非数字输入时提示并重新读取，避免 NumberFormatException
+     * 穿透 main 使整个演示程序崩溃。
+     */
+    private static int readInt(Scanner scanner, String prompt) {
+        while (true) {
+            System.out.print(prompt);
+            String line = scanner.nextLine().trim();
+            try {
+                return Integer.parseInt(line);
+            } catch (NumberFormatException e) {
+                System.out.println("请输入有效的数字");
             }
         }
     }
@@ -142,7 +154,7 @@ public class MyBatisDemo {
                 }
                 if (firstLine) {
                     firstLine = false;
-                    if (line.toLowerCase().startsWith("username")) {
+                    if (line.toLowerCase(Locale.ROOT).startsWith("username")) {
                         continue;
                     }
                 }
@@ -178,20 +190,16 @@ public class MyBatisDemo {
     }
 
     private static void pageQuery(Scanner scanner, UserService userService) {
-        System.out.print("页码：");
-        int pageNum = Integer.parseInt(scanner.nextLine().trim());
-        System.out.print("每页条数：");
-        int pageSize = Integer.parseInt(scanner.nextLine().trim());
+        int pageNum = readInt(scanner, "页码：");
+        int pageSize = readInt(scanner, "每页条数：");
         PageInfo<User> page = userService.selectPageByHelper(pageNum, pageSize);
         System.out.println("第 " + page.getPageNum() + " 页，共 " + page.getTotal() + " 条：");
         page.getList().forEach(u -> System.out.println("  " + u));
     }
 
     private static void transfer(Scanner scanner, AccountService accountService) {
-        System.out.print("转出账户ID：");
-        int fromId = Integer.parseInt(scanner.nextLine().trim());
-        System.out.print("转入账户ID：");
-        int toId = Integer.parseInt(scanner.nextLine().trim());
+        int fromId = readInt(scanner, "转出账户ID：");
+        int toId = readInt(scanner, "转入账户ID：");
         System.out.print("金额：");
         String amountText = scanner.nextLine().trim();
         try {
@@ -206,8 +214,7 @@ public class MyBatisDemo {
     }
 
     private static void userWithOrders(Scanner scanner, UserService userService) {
-        System.out.print("用户ID：");
-        int id = Integer.parseInt(scanner.nextLine().trim());
+        int id = readInt(scanner, "用户ID：");
         User user = userService.selectUserWithOrders(id);
         if (user == null) {
             System.out.println("用户不存在");
@@ -220,8 +227,7 @@ public class MyBatisDemo {
     }
 
     private static void ordersByUser(Scanner scanner, OrderService orderService) {
-        System.out.print("用户ID：");
-        int userId = Integer.parseInt(scanner.nextLine().trim());
+        int userId = readInt(scanner, "用户ID：");
         List<Order> orders = orderService.selectByUserId(userId);
         System.out.println("共 " + orders.size() + " 条订单：");
         orders.forEach(o -> System.out.println("  " + o));

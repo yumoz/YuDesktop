@@ -60,7 +60,7 @@ public class OrderMapperTest {
             assertNotNull(order.getId());
         } finally {
             if (order.getId() != null) {
-                session.delete("com.example.mapper.OrderMapper.deleteById", order.getId());
+                orderMapper.deleteById(order.getId());
             }
         }
     }
