@@ -14,6 +14,16 @@
 - 测试: JUnit 4.13.2 + Mockito 5
 - 代码质量: Checkstyle + SpotBugs（**均为阻断式质量门**）+ JaCoCo 覆盖率报告
 - CI: GitHub Actions（SQLite 内嵌，无需数据库服务）+ Dependabot
+- JNI（可选）: AlgoEM 电磁算法 SDK 的 SWIG/Java 绑定，见下方「AlgoEM JNI 集成」
+
+## AlgoEM JNI 集成（可选能力）
+
+项目附带了 `lib/AlgoEM.jar`（SWIG 生成的 `com.yumoz.algoem` 包）和 `lib/native/` 下的三个 **Windows x64** 原生库（`AlgoEMJNI.dll`、`AlgoEM.dll`、`yalgo_log.dll`），来自 `SimpleAlgo` 仓库的 AlgoEM SDK。
+
+- **加载**：`com.example.jni.AlgoEmNative.load()` 按依赖顺序加载 DLL（yalgo_log → AlgoEM → AlgoEMJNI），路径优先取 `algoem.native.dir` / `java.library.path`，回退到工作目录 `lib/native`。JDK 22+ 需 `--enable-native-access=ALL-UNNAMED`（pom 的 exec/surefire 已配置）。
+- **验证**：`AlgoEmJniTest` 覆盖 `TestInJava.add/get_value`、`RadarGeoParam` 字段往返、`RadarCalculations.calculate_snr`。非 Windows 环境（Linux CI）自动跳过。
+- **能力范围**：SWIG 缺少 `std::string`/`double&` typemap，`Equipment` 族构造函数与 `RadarGeoCoverage3D` 的部分输出参数方法无法直接用 Java 类型调用；可用的是值为基本类型的 getter/setter 和静态计算方法。
+- **注意**：JNI 是独立演示能力，与 MyBatis 主流程无耦合；`AlgoEmNative.isAvailable()` 为 false 时业务代码完全不受影响。
 
 ## 功能特性（演示的 MyBatis 知识点）
 

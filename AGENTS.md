@@ -62,11 +62,14 @@ src/main/java/com/example/
 │   ├── UserTypeTypeHandler.java  # enum <-> int code (global)
 │   └── CentsTypeHandler.java     # BigDecimal 元 <-> INTEGER 分 (global, money)
 ├── datasource/HikariDataSourceFactory.java # MyBatis DataSourceFactory for HikariCP
+├── jni/AlgoEmNative.java        # loads bundled AlgoEM SWIG/JNI DLLs (Windows x64, optional)
 └── util/
     ├── SqlSessionFactoryUtil.java # SqlSessionFactory singleton (DCL, injects app.db.url)
     ├── SqlSessionTemplate.java    # session lifecycle template (auto-commit / programmatic tx)
     └── DatabaseInit.java         # SQLite schema initializer (ScriptRunner)
 ```
+
+**JNI add-on:** `lib/AlgoEM.jar` (system-scoped dependency) + `lib/native/*.dll` are bundled from SimpleAlgo's AlgoEM SDK (SWIG-generated `com.yumoz.algoem`). `AlgoEmNative.load()` loads DLLs in dependency order (yalgo_log → AlgoEM → AlgoEMJNI) and returns false when unavailable — JNI tests self-skip on Linux CI. pom sets `--enable-native-access=ALL-UNNAMED` and `java.library.path` for exec/surefire. The system-scope path warning is expected (single-module project, no downstream consumers). Do not mix this optional capability into MyBatis code paths.
 
 Config lives in `src/main/resources/`: `mybatis-config.xml` (HikariCP datasource via `com.example.datasource.HikariDataSourceFactory`, `logImpl=SLF4J`, registers all 3 mappers, global TypeHandlers + PageHelper + CreateTimeInterceptor plugins), `logback.xml` (`org.apache.ibatis` at DEBUG to see dynamic SQL / pagination rewrite / cache hits), `db/init.sql`, `generator/generatorConfig.xml`. Docs (`docs/`, numbered for reading order): `01-mybatis-internals.md` (interview notes), `02-interview-enhancement-overview.md` (feature overview), `03-spring-integration-guide.md` (evolution guide). `docs/superpowers/` holds local-only AI design/plan artifacts — gitignored, not committed.
 

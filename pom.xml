@@ -78,19 +78,35 @@
             <version>4.13.2</version>
             <scope>test</scope>
         </dependency>
+
+        <!-- AlgoEM JNI 封装（SWIG 生成的 Java 类，随项目附带，不依赖外部路径）。
+             原生 DLL 在 lib/native/，由 AlgoEmNative 按 java.library.path 加载。 -->
+        <dependency>
+            <groupId>com.yumoz</groupId>
+            <artifactId>AlgoEM</artifactId>
+            <version>1.0</version>
+            <scope>system</scope>
+            <systemPath>${project.basedir}/lib/AlgoEM.jar</systemPath>
+        </dependency>
     </dependencies>
 
     <build>
         <plugins>
             <!-- 运行入口类 -->
-            <plugin>
-                <groupId>org.codehaus.mojo</groupId>
-                <artifactId>exec-maven-plugin</artifactId>
-                <version>3.1.0</version>
-                <configuration>
-                    <mainClass>com.example.MyBatisDemo</mainClass>
-                </configuration>
-            </plugin>
+        <plugin>
+            <groupId>org.codehaus.mojo</groupId>
+            <artifactId>exec-maven-plugin</artifactId>
+            <version>3.1.0</version>
+            <configuration>
+                <mainClass>com.example.MyBatisDemo</mainClass>
+                <!-- JDK 22+ 默认禁用未命名模块的 native 访问，JNI 加载需显式开启；
+                     java.library.path 指向随项目附带的 lib/native -->
+                <jvmArgs>
+                    <jvmArg>--enable-native-access=ALL-UNNAMED</jvmArg>
+                    <jvmArg>-Djava.library.path=${project.basedir}/lib/native</jvmArg>
+                </jvmArgs>
+            </configuration>
+        </plugin>
 
             <!-- 测试执行：测试进程使用独立数据库 target/test.db，与主库 yujavalab.db 隔离（mvn clean 自动清除） -->
             <plugin>
@@ -102,7 +118,11 @@
                         <app.db.url>jdbc:sqlite:target/test.db</app.db.url>
                         <!-- 测试库仍需每次全量重建，走 init.sql；主库默认走幂等脚本保留数据 -->
                         <app.db.reset>true</app.db.reset>
+                        <algoem.native.dir>${project.basedir}/lib/native</algoem.native.dir>
+                        <java.library.path>${project.basedir}/lib/native</java.library.path>
                     </systemPropertyVariables>
+                    <!-- JNI 测试需要开放 native 访问；Linux CI 无 DLL 时测试会优雅跳过 -->
+                    <argLine>--enable-native-access=ALL-UNNAMED @{argLine}</argLine>
                 </configuration>
             </plugin>
 
