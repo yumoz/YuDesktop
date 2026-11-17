@@ -80,7 +80,8 @@ mvnw (mvnw.cmd)                 # Maven Wrapper，锁定 Maven 3.9.11
 ├── src/main/resources/
 │   ├── mybatis-config.xml              # HikariCP + 3 个 mapper + TypeHandler + PageHelper + 拦截器 + logImpl
 │   ├── logback.xml
-│   ├── db/init.sql                     # 建表 + 种子数据（zhangsan/lisi、订单、账户 1000/500）
+│   ├── db/init.sql                     # 全量重建脚本（app.db.reset=true / 测试库）
+│   ├── db/init-idempotent.sql          # 幂等初始化脚本（默认，主库数据跨运行保留）
 │   ├── mapper/                         # UserMapper.xml / OrderMapper.xml / AccountMapper.xml
 │   └── generator/generatorConfig.xml
 ├── src/test/java/com/example/
@@ -89,7 +90,8 @@ mvnw (mvnw.cmd)                 # Maven Wrapper，锁定 Maven 3.9.11
 │   ├── typehandler/UserTypeTypeHandlerTest
 │   └── interceptor/CreateTimeInterceptorTest
 ├── data/users.csv                      # 批量导入演示数据
-├── docs/                               # mybatis-internals.md 面试笔记、spring-integration-guide.md 演进指南
+├── docs/                               # 编号笔记：01 面试原理 / 02 升级介绍 / 03 Spring 演进
+│   └── superpowers/                    # AI 设计/计划过程稿，仅本地保留（gitignore）
 └── config/spotbugs-exclude.xml
 ```
 
@@ -97,9 +99,11 @@ mvnw (mvnw.cmd)                 # Maven Wrapper，锁定 Maven 3.9.11
 
 - 默认 `jdbc:sqlite:yujavalab.db`（首次运行自动创建，`*.db` 已 gitignore）。
 - **URL 可配置**：系统属性 `app.db.url` 覆盖；`SqlSessionFactoryUtil` 构建时注入 `mybatis-config.xml` 的 `${app.db.url}` 占位符。
-- **测试隔离**：surefire 将测试进程固定为 `jdbc:sqlite:target/test.db`，与主库隔离，`mvn clean` 自动清除。
-- 每次运行/测试 `DatabaseInit.init()` 用 MyBatis `ScriptRunner` 重建表 + 种子数据（引号/注释感知的语句拆分），**不要期望状态跨运行保留**。
-- **金额列以分为单位存整数**：`account.balance` INTEGER 分（种子 100000/50000 = 1000.00/500.00 元）；`orders.amount` 仍是 REAL（Java `Double`，两种约定勿混用）。
+- **数据持久化（默认）**：主库每次启动执行 `db/init-idempotent.sql`——`CREATE TABLE IF NOT EXISTS` + 种子 `INSERT ... WHERE NOT EXISTS` 补缺，**不删表不清库**，新增的业务数据跨运行保留；已存在的种子行不会被覆盖。
+- **强制重建**：系统属性 `app.db.reset=true` 时改走 `db/init.sql` 全量重建（DROP + CREATE + 种子），用于把库恢复成初始状态。
+- **测试隔离**：surefire 将测试进程固定为 `jdbc:sqlite:target/test.db` 且设置 `app.db.reset=true`，每次全量重建，与主库隔离，`mvn clean` 自动清除。
+- 建库统一由 `DatabaseInit.init()` 用 MyBatis `ScriptRunner` 执行脚本（引号/注释感知的语句拆分），**不要期望主库种子行被反复重置**。
+- **数据库列约定**：`account.balance` INTEGER 分（种子 100000/50000 = 1000.00/500.00 元）；`orders.amount` 仍是 REAL（Java `Double`，两种约定勿混用）。
 
 ## 测试说明
 
@@ -119,6 +123,8 @@ mvnw (mvnw.cmd)                 # Maven Wrapper，锁定 Maven 3.9.11
 ## 相关文档
 
 - `AGENTS.md` — 开发工作指引（含约定与已知事项）
-- `docs/mybatis-internals.md` — MyBatis 面试笔记
-- `docs/spring-integration-guide.md` — 从裸 MyBatis 演进到 Spring 管理的指南
-- `docs/superpowers/specs/` — 设计文档
+- `docs/01-mybatis-internals.md` — MyBatis 原理速查 / 面试讲稿
+- `docs/03-spring-integration-guide.md` — 从裸 MyBatis 演进到 Spring 管理的指南
+- `docs/02-interview-enhancement-overview.md` — 2026-08-10 面试增强升级介绍（历史快照）
+- `docs/superpowers/` — AI 生成的设计与实施计划（过程稿，**不上传 git**，仅本地参考）
+- `WORK_LOG.md` — 会话工作记录与经验教训（原 `PROJECT_MEMORY.md`）

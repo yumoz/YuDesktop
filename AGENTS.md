@@ -34,11 +34,11 @@ mvn mybatis-generator:generate                      # regenerate entity/mapper f
 
 SQLite — no server needed. **DB URL is configurable** via the system property `app.db.url` (default `jdbc:sqlite:yujavalab.db`). `SqlSessionFactoryUtil` injects it into the `${app.db.url}` placeholder in `mybatis-config.xml`, so it must stay consistent with `DatabaseInit.DEFAULT_DB_URL`.
 
-**DB is reset on every run/test.** `DatabaseInit.init()` runs `src/main/resources/db/init.sql` through MyBatis `ScriptRunner` (comment/quote-aware statement splitting — never split SQL by hand with `split(";")`), which drops/recreates tables and seeds `zhangsan`/`lisi`. Do not expect state to persist between runs.
+**Default: data persists across runs.** `DatabaseInit.init()` picks the script by system property `app.db.reset` (default `false` → `/db/init-idempotent.sql`): `CREATE TABLE IF NOT EXISTS` + `INSERT ... SELECT ... WHERE NOT EXISTS` seeds — no DROP, no data loss; existing seed rows are never overwritten, so user edits/new rows survive. `app.db.reset=true` switches to `/db/init.sql` for a full DROP+CREATE+seed rebuild (use to restore a pristine DB). Both scripts are run through MyBatis `ScriptRunner` (comment/quote-aware statement splitting — never split SQL by hand with `split(";")`); keep their schemas and seed values in sync.
 
 **Money is stored as INTEGER cents** (SQLite REAL is IEEE double — arithmetic drifts). `account.balance` holds cents; Java side stays `BigDecimal` 元 via the globally-registered `CentsTypeHandler` (see Conventions). `orders.amount` is still REAL + `Order.amount: Double` (out of scope — don't mix the two conventions).
 
-**Test isolation:** surefire pins the test JVM to `jdbc:sqlite:target/test.db` (via `systemPropertyVariables` in `pom.xml`), so tests never touch the dev `yujavalab.db`; `mvn clean` removes it.
+**Test isolation:** surefire pins the test JVM to `jdbc:sqlite:target/test.db` **and sets `app.db.reset=true`** (via `systemPropertyVariables` in `pom.xml`), so tests always get a full rebuild and never touch or depend on the dev `yujavalab.db`; `mvn clean` removes it.
 
 Schema (from `init.sql`): `user` (`id`, `username`, `password`, `email`, `user_type`, `create_time`), `orders` (`id`, `user_id`, `order_no`, `amount` REAL, seeded 3 rows), `account` (`id`, `account_no`, `name`, `balance` INTEGER 分, seeded `100000`/`50000` = 1000.00/500.00 元). `data/users.csv` is a sample input for the demo's batch-import menu option. Tests depend on seed balances (1000.00/500.00); `AccountServiceTest`/`AccountMapperTest` rebuild the DB in `@Before` per case and are **not** order-sensitive.
 
@@ -68,7 +68,7 @@ src/main/java/com/example/
     └── DatabaseInit.java         # SQLite schema initializer (ScriptRunner)
 ```
 
-Config lives in `src/main/resources/`: `mybatis-config.xml` (HikariCP datasource via `com.example.datasource.HikariDataSourceFactory`, `logImpl=SLF4J`, registers all 3 mappers, global TypeHandlers + PageHelper + CreateTimeInterceptor plugins), `logback.xml` (`org.apache.ibatis` at DEBUG to see dynamic SQL / pagination rewrite / cache hits), `db/init.sql`, `generator/generatorConfig.xml`. Docs: `docs/mybatis-internals.md`, `docs/spring-integration-guide.md`, `docs/superpowers/specs|plans/`.
+Config lives in `src/main/resources/`: `mybatis-config.xml` (HikariCP datasource via `com.example.datasource.HikariDataSourceFactory`, `logImpl=SLF4J`, registers all 3 mappers, global TypeHandlers + PageHelper + CreateTimeInterceptor plugins), `logback.xml` (`org.apache.ibatis` at DEBUG to see dynamic SQL / pagination rewrite / cache hits), `db/init.sql`, `generator/generatorConfig.xml`. Docs (`docs/`, numbered for reading order): `01-mybatis-internals.md` (interview notes), `02-interview-enhancement-overview.md` (feature overview), `03-spring-integration-guide.md` (evolution guide). `docs/superpowers/` holds local-only AI design/plan artifacts — gitignored, not committed.
 
 ## Conventions
 
@@ -116,5 +116,5 @@ Config: `src/main/resources/generator/generatorConfig.xml`. Run `mvn mybatis-gen
 
 ## Other instruction sources
 
-- `PROJECT_MEMORY.md` — session work log + lessons learned (auto-maintained by the dsh-memoir plugin, injected into system prompt); check it before repeating known mistakes.
+- `WORK_LOG.md` (renamed from `PROJECT_MEMORY.md`) — session work log + lessons learned (was auto-maintained by the dsh-memoir plugin, injected into system prompt); check it before repeating known mistakes.
 - Git remote is named **`YuJavaLab`** (not `origin`); default branch `master`.

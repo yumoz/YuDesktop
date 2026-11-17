@@ -1,9 +1,11 @@
 # MyBatis 面试深化升级 — 功能介绍
 
+> **历史快照（2026-08-10）**：本文记录该次升级当时的状态。文中测试数据（21 个，现为 41 个）、金额存储（`REAL`，现为 INTEGER 分 + `CentsTypeHandler`）、数据库初始化（每次 DROP 重建，现默认幂等保留数据）均已变化。**当前状态请以 `README.md` / `AGENTS.md` 为准。**
+
 > 升级日期：2026-08-10
-> 设计文档：`docs/superpowers/specs/2026-08-10-mybatis-interview-enhancement-design.md`
-> 实施计划：`docs/superpowers/plans/2026-08-10-mybatis-interview-enhancement.md`
-> 原理速查：`docs/mybatis-internals.md`
+> 设计文档：`docs/superpowers/04-interview-enhancement-design.md`（本地过程稿）
+> 实施计划：`docs/superpowers/05-interview-enhancement-plan.md`（本地过程稿）
+> 原理速查：`docs/01-mybatis-internals.md`
 
 本次升级为 `java_mybatis`（Java 24 + MyBatis 3.5.13 + SQLite）补齐了 10 个 MyBatis 面试高频考点，并把单表 CRUD 扩展成覆盖事务、缓存、多表、分页、插件、TypeHandler、连接池的完整学习项目。**所有代码基于三层架构扩展，现有测试与种子数据（`zhangsan` id=1）保持不变。**
 
@@ -34,7 +36,7 @@ mvn exec:java           # 交互菜单，选项 5-9 体验新特性
 ### 4. 二级缓存
 - 位置：`UserMapper.xml` 顶部 `<cache eviction="LRU" flushInterval="60000" size="512" readOnly="true"/>`
 - 面试点：一级缓存（SqlSession 级）vs 二级缓存（namespace 级）；`readOnly=true` 免序列化；insert/update/delete 自动清缓存；多表脏读风险
-- 详见：`docs/mybatis-internals.md` 第 5/6 节
+- 详见：`docs/01-mybatis-internals.md` 第 5/6 节
 
 ### 5. 多表关联（一对多）
 - 位置：`orders` 表 + `Order`/`OrderMapper`；`UserMapper.xml#selectUserWithOrders` 用 `<collection>` 嵌套映射
@@ -62,7 +64,7 @@ mvn exec:java           # 交互菜单，选项 5-9 体验新特性
 - 测试：`UserTypeTypeHandlerTest`（Mockito mock ResultSet/PreparedStatement）
 
 ### 10. MyBatis 原理文档
-- 位置：`docs/mybatis-internals.md` — SqlSessionFactory 构建、Mapper 动态代理、四大对象、`#{}`/`${}`、一级/二级缓存、插件原理、TypeHandler、连接池工厂、分页，每节附「本项目落点」
+- 位置：`docs/01-mybatis-internals.md` — SqlSessionFactory 构建、Mapper 动态代理、四大对象、`#{}`/`${}`、一级/二级缓存、插件原理、TypeHandler、连接池工厂、分页，每节附「本项目落点」
 - 用途：面试讲稿素材，直接对应本项目代码
 
 ## Schema 变更（`src/main/resources/db/init.sql`）

@@ -42,3 +42,9 @@ build/
 
 ### MiMoCode ###
 .mimocode/
+
+### Local-only AI process docs（设计/实施计划，不上传）###
+docs/superpowers/
+
+### WorkBuddy workspace data ###
+.workbuddy/

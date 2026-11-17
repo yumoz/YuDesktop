@@ -100,6 +100,8 @@
                 <configuration>
                     <systemPropertyVariables>
                         <app.db.url>jdbc:sqlite:target/test.db</app.db.url>
+                        <!-- 测试库仍需每次全量重建，走 init.sql；主库默认走幂等脚本保留数据 -->
+                        <app.db.reset>true</app.db.reset>
                     </systemPropertyVariables>
                 </configuration>
             </plugin>
