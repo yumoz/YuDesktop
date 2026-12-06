@@ -1,4 +1,4 @@
-# AGENTS.md — java_mybatis
+# AGENTS.md — YuJavaLab
 
 ## Project
 
