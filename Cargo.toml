@@ -3,7 +3,7 @@ resolver = "2"
 members = [
     "crates/yudesktop-core",
     "crates/yudesktop-native",
-    "src-tauri",
+    "app",
 ]
 
 [workspace.package]
@@ -19,3 +19,11 @@ serde_json = "1"
 tracing = "0.1"
 thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
+
+# 便携版：体积优先 + CRT 静态链接（无 vcruntime DLL 依赖）
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

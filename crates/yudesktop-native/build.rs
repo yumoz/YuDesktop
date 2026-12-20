@@ -6,12 +6,20 @@
 fn main() {
     println!("cargo:rerun-if-changed=../../native/include/yudesktop_native.h");
     println!("cargo:rerun-if-changed=../../native/src/yudesktop_native.cpp");
+    println!("cargo:rerun-if-changed=../../native/src/desktop_icons.cpp");
+    println!("cargo:rerun-if-changed=../../native/src/grid_window.cpp");
+    println!("cargo:rerun-if-changed=../../native/src/context_menu.cpp");
+    println!("cargo:rerun-if-changed=../../native/src/pet_window.cpp");
 
     let mut build = cc::Build::new();
     build
         .cpp(true)
         .include("../../native/include")
         .file("../../native/src/yudesktop_native.cpp")
+        .file("../../native/src/desktop_icons.cpp")
+        .file("../../native/src/grid_window.cpp")
+        .file("../../native/src/context_menu.cpp")
+        .file("../../native/src/pet_window.cpp")
         .warnings(false);
 
     // std::filesystem 需要 C++17；MSVC 默认 C++14。
@@ -54,4 +62,7 @@ fn main() {
     println!("cargo:rustc-link-lib=shell32");
     println!("cargo:rustc-link-lib=ole32");
     println!("cargo:rustc-link-lib=uuid");
+    println!("cargo:rustc-link-lib=user32");
+    println!("cargo:rustc-link-lib=gdi32");
+    println!("cargo:rustc-link-lib=comctl32");
 }

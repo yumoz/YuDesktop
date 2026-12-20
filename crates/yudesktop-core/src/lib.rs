@@ -2,6 +2,7 @@
 //!
 //! 这一层刻意不依赖 Windows API 和 Tauri，便于独立单元测试。
 
+pub mod grid;
 pub mod log;
 pub mod rules;
 pub mod service;
