@@ -4,10 +4,10 @@ target/
 !**/src/test/**/target/
 
 ### IntelliJ IDEA ###
-.idea/modules.xml
-.idea/jarRepositories.xml
-.idea/compiler.xml
-.idea/libraries/
+**/.idea/modules.xml
+**/.idea/jarRepositories.xml
+**/.idea/compiler.xml
+**/.idea/libraries/
 *.iws
 *.iml
 *.ipr
@@ -48,3 +48,10 @@ docs/superpowers/
 
 ### WorkBuddy workspace data ###
 .workbuddy/
+
+### Rust / Tauri / Node（YuDesktop）###
+# target/ 已在文件首部忽略（Rust 与 Maven 共用）
+ui/node_modules/
+ui/dist/
+src-tauri/gen/
+Cargo.lock

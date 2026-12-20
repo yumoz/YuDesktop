@@ -1,0 +1,71 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+
+jobs:
+  # 跨平台部分：core crate 纯 Rust，可在 Linux 上编译测试。
+  # C++ 原生层（Win32 Shell API）与 Tauri 打包依赖 Windows，留给本地/自托管 runner。
+  core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (core)
+        run: cargo clippy -p yudesktop-core -- -D warnings
+
+      - name: Test (core)
+        run: cargo test -p yudesktop-core
+
+  # Windows 自托管/托管 runner：编译 C++ 原生层 + Tauri 检查。
+  # windows-latest 自带 MSVC 与 Windows SDK，无需额外安装。
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install frontend deps
+        run: npm --prefix ui ci
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Test native layer
+        run: cargo test -p yudesktop-native
+
+      - name: Clippy (native)
+        run: cargo clippy -p yudesktop-native -- -D warnings
+
+      - name: Build frontend
+        run: npm --prefix ui run build
+
+      - name: Check Tauri app
+        run: cargo check -p yudesktop-app

@@ -1,0 +1,57 @@
+//! 用 cc crate 调用 MSVC 编译 C++ 原生库，避免手工配置 vcvars64.bat。
+//!
+//! 输出为静态库（lib），Rust 侧直接链接；这样无需分发 DLL，也规避 DLL 搜索路径问题。
+//! 若将来需要运行时可替换的 DLL，可改为 crate-type="cdylib" + libloading。
+
+fn main() {
+    println!("cargo:rerun-if-changed=../../native/include/yudesktop_native.h");
+    println!("cargo:rerun-if-changed=../../native/src/yudesktop_native.cpp");
+
+    let mut build = cc::Build::new();
+    build
+        .cpp(true)
+        .include("../../native/include")
+        .file("../../native/src/yudesktop_native.cpp")
+        .warnings(false);
+
+    // std::filesystem 需要 C++17；MSVC 默认 C++14。
+    if build.get_compiler().is_like_msvc() {
+        build.flag_if_supported("/std:c++17");
+    } else {
+        build.flag_if_supported("-std=c++17");
+    }
+
+    // 该开发机未在 shell 中初始化 vcvars64，cc 自动探测不到 Windows SDK。
+    // 显式补充 SDK 头文件路径（库路径由 cc 从 MSVC 工具链解析）。
+    if cfg!(target_os = "windows") {
+        if let Some(sdk) = std::env::var_os("WindowsSdkDir") {
+            let sdk = std::path::PathBuf::from(sdk);
+            let ver =
+                std::env::var("WindowsSDKVersion").unwrap_or_else(|_| "10.0.26100.0".to_string());
+            let inc = sdk.join("Include").join(ver.trim_end_matches('\\'));
+            build.include(inc.join("um"));
+            build.include(inc.join("shared"));
+            build.include(inc.join("ucrt"));
+        } else {
+            // fallback：本机常见安装路径
+            let base = std::path::Path::new(r"C:\Program Files (x86)\Windows Kits\10\Include");
+            if let Some(ver_dir) = std::fs::read_dir(base).ok().and_then(|d| {
+                d.filter_map(|e| e.ok())
+                    .filter(|e| e.path().is_dir())
+                    .max_by_key(|e| e.file_name().clone())
+            }) {
+                let inc = ver_dir.path();
+                build.include(inc.join("um"));
+                build.include(inc.join("shared"));
+                build.include(inc.join("ucrt"));
+            }
+        }
+    }
+
+    build.compile("yudesktop_native");
+
+    // Windows Shell API
+    println!("cargo:rustc-link-lib=shell32");
+    println!("cargo:rustc-link-lib=ole32");
+    println!("cargo:rustc-link-lib=uuid");
+}
