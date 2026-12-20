@@ -99,12 +99,18 @@
             <version>3.1.0</version>
             <configuration>
                 <mainClass>com.example.MyBatisDemo</mainClass>
-                <!-- JDK 22+ 默认禁用未命名模块的 native 访问，JNI 加载需显式开启；
-                     java.library.path 指向随项目附带的 lib/native -->
-                <jvmArgs>
-                    <jvmArg>--enable-native-access=ALL-UNNAMED</jvmArg>
-                    <jvmArg>-Djava.library.path=${project.basedir}/lib/native</jvmArg>
-                </jvmArgs>
+                <!-- exec:java 与 Maven 复用同一个 JVM，因此不接受 JVM 启动参数：
+                     jvmArgs/jvmArg 是无效参数（Maven 会报 "Parameter 'jvmArgs' is unknown"）。
+                     原生库目录只能通过 systemProperties 传入。
+                     注意：当前不加 enable-native-access 仍可用，JNI 只打印一次 "restricted method" 警告。
+                     若将来 JDK 默认阻断 native access，改用 exec:exec（executable 设为 java + 参数列表），
+                     或在 IDE 的 VM options 里加上该启动参数。 -->
+                <systemProperties>
+                    <systemProperty>
+                        <key>java.library.path</key>
+                        <value>${project.basedir}/lib/native</value>
+                    </systemProperty>
+                </systemProperties>
             </configuration>
         </plugin>
 

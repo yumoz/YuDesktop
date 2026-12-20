@@ -12,12 +12,15 @@ Single-module Maven project (Java 24 target, dev box runs JDK 25; MyBatis 3.5.13
 
 **`com.example.MyBatisDemo`** — the demo runner. Uses `UserService` (not raw mappers). `mvn exec:java` opens an interactive console menu that reads from stdin — it blocks waiting for input in a non-interactive shell. Invalid numeric input re-prompts via `readInt(...)` (never crashes).
 
+**There is no GUI and no web layer** — console only. `target/YuJavaLab-1.0-SNAPSHOT.jar` is a plain library jar (no `Main-Class`, no shaded deps), so `java -jar` does NOT work; the app must be started through Maven `exec:java` or an IDE run configuration. `run.sh` / `run.bat` wrap `mvnw exec:java` (cd to project root, JDK check, forward extra args; `run.bat` keeps the window open when double-clicked).
+
 ## Commands
 
 ```bash
+./run.sh / run.bat                                  # launcher wrapper around mvnw exec:java
 mvn clean compile                                   # build
 mvn exec:java                                       # run (interactive menu, blocks on stdin)
-mvn test                                            # all tests (41)
+mvn test                                            # all tests (44)
 mvn test -Dtest=UserMapperTest                      # single test class
 mvn verify                                          # THE gate: tests + checkstyle + spotbugs + jacoco report (all blocking)
 mvn checkstyle:check                                # code style only
@@ -25,6 +28,8 @@ mvn spotbugs:check                                  # static analysis only (pom 
 mvn mybatis-generator:generate                      # regenerate entity/mapper from DB
 ./mvnw (mvnw.cmd on Windows)                        # Maven wrapper — pins Maven 3.9.11, prefer it in CI-like contexts
 ```
+
+> **exec plugin limits JVM args:** `exec:java` runs inside Maven's own JVM, so `jvmArgs`/`jvmArg` are NOT valid parameters (Maven warns `Parameter 'jvmArgs' is unknown`) — `java.library.path` goes through `systemProperties` instead. JNI still loads without `enable-native-access` (JDK 25 prints one "restricted method" warning); if a future JDK blocks it, switch to `exec:exec` with an explicit `java` command line. `run.bat` must stay ASCII-only — `cmd.exe` misparses UTF-8 text in `.bat` files even under `chcp 65001`.
 
 > **PowerShell quoting:** an unquoted `-D` argument whose key contains a dot gets split at the dot (`-Dfoo.bar=1` → Maven sees `.bar=1` → "Unknown lifecycle phase"). Quote it: `'-Dfoo.bar=1'`. Dot-less keys (`-Dtest=X`) are fine unquoted.
 >

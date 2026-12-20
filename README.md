@@ -45,17 +45,25 @@
 ## 快速开始
 
 ```bash
-mvn clean compile   # 编译
-mvn exec:java       # 运行（交互式控制台菜单，需在交互终端执行）
-mvn test            # 全部测试（41 个）
-mvn verify          # 完整验证：测试 + Checkstyle + SpotBugs（质量门均为阻断式）+ JaCoCo 报告
+# 最省事：一键启动脚本（自动切目录、检查 JDK、优先用 Maven Wrapper）
+./run.sh          # Git Bash / Linux / macOS
+run.bat           # Windows：双击，或命令行执行
+
+# 等价的手动方式
+./mvnw clean compile   # 编译
+./mvnw exec:java       # 运行（交互式控制台菜单，需在交互终端执行）
+./mvnw test            # 全部测试（44 个）
+./mvnw verify          # 完整验证：测试 + Checkstyle + SpotBugs（质量门均为阻断式）+ JaCoCo 报告
 ```
 
-构建入口也可用 Maven Wrapper（`./mvnw` 或 Windows 下 `mvnw.cmd`，锁定 Maven 3.9.11）。
+Windows 下用 `mvnw.cmd`。脚本会把额外参数透传给 Maven，例如 `./run.sh -Dapp.db.reset=true`。
+
+> `java -jar target/YuJavaLab-1.0-SNAPSHOT.jar` **不可用**：该 jar 不是 fat jar、没有 `Main-Class`，必须由 Maven（或 IDE）拼接 classpath 启动。
 
 ## 命令速查
 
 ```bash
+./run.sh / run.bat              # 一键启动（封装 mvn exec:java，推荐）
 mvn compile                     # 编译
 mvn exec:java                   # 运行（交互菜单：CRUD/导入/动态查询/分页/转账/多表）
 mvn test                        # 测试
@@ -72,9 +80,10 @@ mvnw (mvnw.cmd)                 # Maven Wrapper，锁定 Maven 3.9.11
 ```
 ├── pom.xml
 ├── checkstyle.xml
+├── run.sh / run.bat              # 一键启动脚本（封装 mvnw exec:java）
 ├── .github/workflows/maven.yml  # CI：SQLite 内嵌 + JDK 24
 ├── src/main/java/com/example/
-│   ├── MyBatisDemo.java                # 控制台演示入口（10 个功能菜单）
+│   ├── MyBatisDemo.java                # 控制台演示入口（9 个功能菜单 + 0 退出）
 │   ├── entity/                         # User, UserType(enum), UserQuery, Order, Account(BigDecimal)
 │   ├── mapper/                         # UserMapper/OrderMapper/AccountMapper 接口（XML 在 resources/mapper）
 │   ├── service/ + impl/                # 三层业务层（接口 + 实现）
