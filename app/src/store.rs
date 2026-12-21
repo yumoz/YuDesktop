@@ -359,6 +359,14 @@ impl GridStore {
         Ok(v)
     }
 
+    /// 设置音乐播放器的音乐目录，返回规范化后的路径文本。
+    pub fn set_music_dir(&mut self, dir: &str) -> Result<String, String> {
+        let d = dir.trim().to_string();
+        self.config.music_dir = d.clone();
+        self.save()?;
+        Ok(d)
+    }
+
     /// 切换桌面格子总开关，返回新状态。
     pub fn toggle_overlay(&mut self) -> Result<bool, String> {
         self.config.visible = !self.config.visible;
@@ -717,6 +725,12 @@ mod tests {
         assert_eq!(s.set_opacity(150).unwrap(), 100);
         assert_eq!(s.set_opacity(40).unwrap(), 40);
         assert_eq!(s.config.opacity, 40);
+
+        let md = s.set_music_dir("  C:\\Music  ").unwrap();
+        assert_eq!(md, "C:\\Music");
+        assert_eq!(s.config.music_dir, "C:\\Music");
+        let reloaded = GridConfig::load(&s.config_path).unwrap();
+        assert_eq!(reloaded.music_dir, "C:\\Music");
 
         let note = s.create_note().unwrap();
         s.update_note_text(&note, "todo").unwrap();

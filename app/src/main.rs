@@ -10,6 +10,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use chrono::TimeZone;
 use store::{GridStore, LANG_EN};
 use yudesktop_core::grid::{truncate_utf8, Grid, ItemSortMode};
 use yudesktop_core::theme::{self, GridTheme};
@@ -20,8 +21,8 @@ use yudesktop_native::{
     GRID_EVENT_RECT_CHANGED, GRID_EVENT_REMOVE_ITEM, GRID_EVENT_SET_OPACITY, GRID_EVENT_SET_THEME,
     GRID_EVENT_SORT_ITEMS, GRID_EVENT_TOGGLE_COLLAPSE, NOTE_ACTION_DELETE, NOTE_ACTION_RECT,
     NOTE_ACTION_TEXT, SETTINGS_ACTION_QUIT, SETTINGS_ACTION_SET_AUTOSTART,
-    SETTINGS_ACTION_SET_LANGUAGE, SETTINGS_ACTION_SET_OPACITY, SETTINGS_ACTION_SET_THEME,
-    SETTINGS_ACTION_TOGGLE_OVERLAY,
+    SETTINGS_ACTION_SET_LANGUAGE, SETTINGS_ACTION_SET_MUSIC_DIR, SETTINGS_ACTION_SET_OPACITY,
+    SETTINGS_ACTION_SET_THEME, SETTINGS_ACTION_TOGGLE_OVERLAY,
 };
 
 /// 运行数据目录：`%LOCALAPPDATA%\YuDesktop`（C 盘用户目录，移动 exe 后仍可打开已归档格子）。
@@ -88,6 +89,15 @@ fn changelog_text() -> String {
     format!(
         "YuDesktop v{version} 升级内容\n\
          ============================\n\
+         1. 设置界面改造：右侧渐变彩色背景与圆角卡片、彩色按钮；导航合并为「设置 / 语言 / 版本信息」\n\
+         2. 格子透明度改为可拖动渐变色滑条，实时调整格子背景/边框透明度\n\
+         3. 「版本信息」仅展示版本号与编译信息（目标平台、构建类型、Rust 版本、构建时间），不再显示文字块\n\
+         4. 「启动」并入「设置」，并可在此配置音乐播放器目录\n\
+         5. 新增桌面音乐播放器组件：格子菜单「音乐播放器」单独打开，右上角 ⚙ 设置可选择音乐来源（目录）；支持播放/暂停、下一曲、单曲循环、进度与播放动效，可拖动调整大小、与格子对齐并支持边缘停靠隐藏\n\
+         6. 硬件信息改为独立「硬件信息」格子（格子菜单单独打开），可调整大小、拖动/缩放时与格子对齐并支持边缘停靠隐藏；普通格子折叠后变成窄条，折叠/展开不再在设置右侧栏显示提示\n\
+         \n\
+         v0.3.0\n\
+         ------\n\
          1. 缩放格子宽高时同样显示对齐参考线并自动吸附（与其它格子、便签及屏幕边缘/中心线对齐）\n\
          2. 运行数据（grid.json、grids/ 归档文件、日志与 CHANGELOG.txt）改存到 %LOCALAPPDATA%\\YuDesktop，移动 exe 位置后仍能打开原来归档的格子；旧版 exe 同目录数据首次启动自动迁移并改写路径\n\
          3. 折叠（最小化）状态面板的 CPU / 内存 / 磁盘信息新增彩色图形化进度条，占用越高颜色由绿变橙再变红\n\
@@ -111,6 +121,28 @@ fn changelog_text() -> String {
          - 桌面便签、开机自启动、上下左右边缘自动隐藏\n\
          - 应用图标（assets/yumoz.ico）与内嵌版本信息\n",
         version = env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// 编译信息（目标平台 / 构建类型 / Rust 版本 / 构建时间）。
+fn build_info_text() -> String {
+    let secs: i64 = env!("YD_BUILD_UNIX").parse().unwrap_or(0);
+    let when = chrono::Local
+        .timestamp_opt(secs, 0)
+        .single()
+        .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let profile = if env!("YD_PROFILE") == "release" {
+        "Release 便携版"
+    } else {
+        "Debug 开发版"
+    };
+    format!(
+        "目标平台  {} · {}\n{}\n构建时间  {}",
+        env!("YD_TARGET"),
+        profile,
+        env!("YD_RUSTC"),
+        when
     )
 }
 
@@ -275,7 +307,8 @@ fn refresh_settings_ui(store: &GridStore) {
     native::settings_set_theme(theme_idx as i32);
     native::settings_set_autostart(native::autostart_is_enabled());
     native::settings_set_version(&format!("YuDesktop v{}", env!("CARGO_PKG_VERSION")));
-    native::settings_set_changelog(&changelog_text());
+    native::settings_set_build_info(&build_info_text());
+    native::settings_set_music_dir(&store.config.music_dir);
     native::settings_end_update();
 }
 
@@ -335,6 +368,7 @@ fn main() {
         if let Ok(g) = store.lock() {
             apply_theme(&g);
             let _ = native::grid_window_set_language(g.lang());
+            let _ = native::grid_window_set_music_dir(&g.config.music_dir);
             refresh_grid(&g);
             let _ = native::grid_window_set_visible(g.config.visible);
         }
@@ -383,23 +417,10 @@ fn main() {
                         }
                     }
                     GRID_EVENT_TOGGLE_COLLAPSE => {
-                        match g.toggle_visible_collapsed(event.index.max(0) as usize) {
-                            Ok(Some((collapsed, title))) => {
-                                refresh_grid(&g);
-                                status = txt(
-                                    lang,
-                                    format!(
-                                        "「{title}」已{}",
-                                        if collapsed { "折叠" } else { "展开" }
-                                    ),
-                                    format!(
-                                        "\"{title}\" {}",
-                                        if collapsed { "collapsed" } else { "expanded" }
-                                    ),
-                                );
-                            }
-                            Ok(None) => {}
-                            Err(e) => status = e,
+                        if let Err(e) = g.toggle_visible_collapsed(event.index.max(0) as usize) {
+                            status = e;
+                        } else {
+                            refresh_grid(&g);
                         }
                     }
                     GRID_EVENT_SORT_ITEMS => {
@@ -518,6 +539,32 @@ fn main() {
             notify_status(&status);
         }) {
             log_line(&format!("重命名回调安装失败：{}", e));
+        }
+    }
+
+    // 音乐组件设置菜单选择音乐来源后回调：保存目录并刷新播放器/设置窗口
+    {
+        let md_store = Arc::clone(&store);
+        if let Err(e) = native::grid_window_set_music_dir_callback(move |path| {
+            let mut status = String::new();
+            if let Ok(mut g) = md_store.lock() {
+                let lang = g.lang();
+                match g.set_music_dir(&path) {
+                    Ok(dir) => {
+                        let _ = native::grid_window_set_music_dir(&dir);
+                        native::settings_set_music_dir(&dir);
+                        status = txt(
+                            lang,
+                            format!("音乐来源已设为：{dir}"),
+                            format!("Music source set to: {dir}"),
+                        );
+                    }
+                    Err(e) => status = e,
+                }
+            }
+            notify_status(&status);
+        }) {
+            log_line(&format!("音乐目录回调安装失败：{}", e));
         }
     }
 
@@ -653,6 +700,31 @@ fn main() {
                         }
                     }
                 }
+                SETTINGS_ACTION_SET_MUSIC_DIR => {
+                    if let Ok(mut g) = set_store.lock() {
+                        let lang = g.lang();
+                        match g.set_music_dir(&ev.name) {
+                            Ok(dir) => {
+                                let _ = native::grid_window_set_music_dir(&dir);
+                                native::settings_set_music_dir(&dir);
+                                status = if dir.is_empty() {
+                                    txt(
+                                        lang,
+                                        "音乐目录已清除".to_string(),
+                                        "Music folder cleared".to_string(),
+                                    )
+                                } else {
+                                    txt(
+                                        lang,
+                                        format!("音乐目录已设为：{dir}"),
+                                        format!("Music folder set to: {dir}"),
+                                    )
+                                };
+                            }
+                            Err(e) => status = e,
+                        }
+                    }
+                }
                 SETTINGS_ACTION_SET_AUTOSTART => {
                     let enable = ev.index != 0;
                     let ok = native::autostart_set(enable);
@@ -714,8 +786,8 @@ fn main() {
             refresh_settings_ui(&g);
             notify_status(&txt(
                 g.lang(),
-                "就绪：设置中可修改主题/透明度/语言；格子右上角菜单可新建格子、便签、外观、排序，拖到左右屏幕边缘自动隐藏".to_string(),
-                "Ready: adjust theme/opacity/language in settings; use the top-right grid menu for new grid/note/appearance/sort; drag a grid to the left/right screen edge to auto-hide".to_string(),
+                "就绪：设置中可修改主题/透明度/语言/音乐目录；格子右上角菜单可新建格子、便签、打开音乐播放器与硬件信息，拖到屏幕边缘自动隐藏".to_string(),
+                "Ready: adjust theme/opacity/language/music folder in settings; use the grid menu for new grid/note/music player/hardware info; drag a grid to a screen edge to auto-hide".to_string(),
             ));
         }
         native::settings_show();
@@ -731,6 +803,7 @@ fn main() {
     native::grid_window_clear_callback();
     native::grid_window_clear_drop_callback();
     native::grid_window_clear_rename_callback();
+    native::grid_window_clear_music_dir_callback();
     native::grid_window_destroy();
     native::notes_clear_callback();
     native::notes_destroy_all();

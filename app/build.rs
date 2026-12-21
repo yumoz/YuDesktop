@@ -66,6 +66,29 @@ fn main() {
     println!("cargo:rerun-if-changed=../assets/yumoz.ico");
     println!("cargo:rerun-if-changed=../assets/yumoz.png");
 
+    // 构建信息（设置窗口「版本信息」展示）
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    println!("cargo:rustc-env=YD_BUILD_UNIX={unix_secs}");
+    println!(
+        "cargo:rustc-env=YD_TARGET={}",
+        std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string())
+    );
+    println!(
+        "cargo:rustc-env=YD_PROFILE={}",
+        std::env::var("PROFILE").unwrap_or_else(|_| "release".to_string())
+    );
+    let rustc_ver = Command::new("rustc")
+        .arg("--version")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "rustc".to_string());
+    println!("cargo:rustc-env=YD_RUSTC={rustc_ver}");
+
     if !cfg!(target_os = "windows") {
         return;
     }

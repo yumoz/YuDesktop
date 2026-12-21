@@ -18,6 +18,7 @@ unsafe extern "C" {
     fn yd_grid_window_set_appearance(theme_index: c_int, opacity: c_int) -> c_int;
     fn yd_grid_window_set_visible(visible: c_int) -> c_int;
     fn yd_grid_window_set_language(lang: c_int) -> c_int;
+    fn yd_grid_window_set_music_dir(path: *const c_char) -> c_int;
     fn yd_grid_window_set_callback(
         callback: Option<unsafe extern "C" fn(c_int, c_int, c_int, c_int, c_int, c_int)>,
     ) -> c_int;
@@ -26,6 +27,9 @@ unsafe extern "C" {
     ) -> c_int;
     fn yd_grid_window_set_rename_callback(
         callback: Option<unsafe extern "C" fn(c_int, *const c_char)>,
+    ) -> c_int;
+    fn yd_grid_window_set_music_dir_callback(
+        callback: Option<unsafe extern "C" fn(*const c_char)>,
     ) -> c_int;
     fn yd_primary_screen_rect(
         out_x: *mut c_int,
@@ -50,7 +54,9 @@ unsafe extern "C" {
     fn yd_settings_set_opacity(percent: c_int);
     fn yd_settings_set_autostart(enabled: c_int);
     fn yd_settings_set_version(text: *const c_char);
+    fn yd_settings_set_build_info(text: *const c_char);
     fn yd_settings_set_changelog(text: *const c_char);
+    fn yd_settings_set_music_dir(path: *const c_char);
     fn yd_settings_end_update();
     fn yd_settings_set_status(text: *const c_char);
     fn yd_autostart_is_enabled() -> c_int;
@@ -217,6 +223,17 @@ pub fn grid_window_set_visible(visible: bool) -> Result<(), NativeError> {
 /// 设置格子右键菜单语言（0 = 中文，1 = English）。
 pub fn grid_window_set_language(lang: i32) -> Result<(), NativeError> {
     let ok = unsafe { yd_grid_window_set_language(lang as c_int) };
+    if ok == 1 {
+        Ok(())
+    } else {
+        Err(NativeError::Win32(-1))
+    }
+}
+
+/// 设置音乐播放器组件的音乐目录（UTF-8 路径，空字符串清除）。
+pub fn grid_window_set_music_dir(path: &str) -> Result<(), NativeError> {
+    let c = to_cstring(path)?;
+    let ok = unsafe { yd_grid_window_set_music_dir(c.as_ptr()) };
     if ok == 1 {
         Ok(())
     } else {
@@ -399,6 +416,43 @@ pub fn grid_window_clear_rename_callback() {
     }
 }
 
+static MUSIC_DIR_CALLBACK: std::sync::atomic::AtomicPtr<()> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+unsafe extern "C" fn music_dir_callback_bridge(path: *const c_char) {
+    let ptr = MUSIC_DIR_CALLBACK.load(std::sync::atomic::Ordering::SeqCst);
+    if ptr.is_null() || path.is_null() {
+        return;
+    }
+    let cb = &*(ptr as *const Box<dyn Fn(String) + Send + Sync>);
+    let path = CStr::from_ptr(path).to_string_lossy().into_owned();
+    cb(path);
+}
+
+/// 设置“音乐组件选择音乐目录”回调。
+pub fn grid_window_set_music_dir_callback<F>(callback: F) -> Result<(), NativeError>
+where
+    F: Fn(String) + Send + Sync + 'static,
+{
+    let boxed: Box<Box<dyn Fn(String) + Send + Sync>> = Box::new(Box::new(callback));
+    let ptr = Box::into_raw(boxed) as *mut ();
+    MUSIC_DIR_CALLBACK.store(ptr, std::sync::atomic::Ordering::SeqCst);
+    if unsafe { yd_grid_window_set_music_dir_callback(Some(music_dir_callback_bridge)) } == 1 {
+        Ok(())
+    } else {
+        MUSIC_DIR_CALLBACK.store(std::ptr::null_mut(), std::sync::atomic::Ordering::SeqCst);
+        Err(NativeError::Win32(-1))
+    }
+}
+
+/// 清除音乐目录回调（释放闭包）。
+pub fn grid_window_clear_music_dir_callback() {
+    let ptr = MUSIC_DIR_CALLBACK.swap(std::ptr::null_mut(), std::sync::atomic::Ordering::SeqCst);
+    if !ptr.is_null() {
+        unsafe { drop(Box::from_raw(ptr as *mut Box<dyn Fn(String) + Send + Sync>)) };
+    }
+}
+
 /// 获取 Windows 桌面目录。
 pub fn desktop_dir() -> Result<PathBuf, NativeError> {
     let mut ptr: *mut c_char = std::ptr::null_mut();
@@ -548,6 +602,7 @@ pub const SETTINGS_ACTION_TOGGLE_OVERLAY: i32 = 10;
 pub const SETTINGS_ACTION_QUIT: i32 = 11;
 pub const SETTINGS_ACTION_SET_OPACITY: i32 = 12;
 pub const SETTINGS_ACTION_SET_AUTOSTART: i32 = 13;
+pub const SETTINGS_ACTION_SET_MUSIC_DIR: i32 = 14;
 
 static SETTINGS_CALLBACK: std::sync::atomic::AtomicPtr<()> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
@@ -656,9 +711,21 @@ pub fn settings_set_version(text: &str) {
     }
 }
 
+pub fn settings_set_build_info(text: &str) {
+    if let Ok(c) = to_cstring(text) {
+        unsafe { yd_settings_set_build_info(c.as_ptr()) }
+    }
+}
+
 pub fn settings_set_changelog(text: &str) {
     if let Ok(c) = to_cstring(text) {
         unsafe { yd_settings_set_changelog(c.as_ptr()) }
+    }
+}
+
+pub fn settings_set_music_dir(path: &str) {
+    if let Ok(c) = to_cstring(path) {
+        unsafe { yd_settings_set_music_dir(c.as_ptr()) }
     }
 }
 

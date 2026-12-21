@@ -69,6 +69,9 @@ YD_API int yd_grid_window_set_visible(int visible);
 /* Set UI language for the grid context menu (0 = zh, 1 = en). */
 YD_API int yd_grid_window_set_language(int lang);
 
+/* Set the music folder used by the desktop music player widget (UTF-8). */
+YD_API int yd_grid_window_set_music_dir(const char* path);
+
 /* Grid interaction events (callback receives these codes):
  *   1   rect changed by drag/resize (index, new rect in virtual coords)
  *   2   hide grid `index`
@@ -94,6 +97,10 @@ YD_API int yd_grid_window_set_drop_callback(YD_GRID_DROP_CALLBACK callback);
 /* Rename requested from the grid menu: called with the new title (UTF-8). */
 typedef void (*YD_GRID_RENAME_CALLBACK)(int grid_index, const char* title);
 YD_API int yd_grid_window_set_rename_callback(YD_GRID_RENAME_CALLBACK callback);
+
+/* Music folder chosen from the music widget settings menu (UTF-8 path). */
+typedef void (*YD_GRID_MUSIC_DIR_CALLBACK)(const char* path);
+YD_API int yd_grid_window_set_music_dir_callback(YD_GRID_MUSIC_DIR_CALLBACK callback);
 
 /* Primary monitor rect in physical pixels. */
 YD_API int yd_primary_screen_rect(int* out_x, int* out_y, int* out_w, int* out_h);
@@ -135,6 +142,7 @@ YD_API int yd_notes_set_language(int lang);
  *   11  quit application
  *   12  set grid opacity      (index = 0..100 percent)
  *   13  set autostart         (index = 0 off / 1 on)
+ *   14  set music folder      (name = UTF-8 folder path)
  */
 typedef void (*YD_SETTINGS_CALLBACK)(int action, int index, const char* name);
 
@@ -153,7 +161,9 @@ YD_API void yd_settings_set_language(int lang);
 YD_API void yd_settings_set_opacity(int percent);
 YD_API void yd_settings_set_autostart(int enabled);
 YD_API void yd_settings_set_version(const char* text);
+YD_API void yd_settings_set_build_info(const char* text);
 YD_API void yd_settings_set_changelog(const char* text);
+YD_API void yd_settings_set_music_dir(const char* path);
 YD_API void yd_settings_end_update(void);
 YD_API void yd_settings_set_status(const char* text);
 

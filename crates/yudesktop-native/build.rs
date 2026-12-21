@@ -67,4 +67,6 @@ fn main() {
     println!("cargo:rustc-link-lib=comdlg32");
     println!("cargo:rustc-link-lib=comctl32");
     println!("cargo:rustc-link-lib=advapi32");
+    println!("cargo:rustc-link-lib=winmm");
+    println!("cargo:rustc-link-lib=msimg32");
 }

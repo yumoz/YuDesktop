@@ -243,6 +243,9 @@ pub struct GridConfig {
     /// 格子填充不透明度百分比（0-100）
     #[serde(default = "default_opacity")]
     pub opacity: u8,
+    /// 音乐播放器组件使用的音乐目录（空表示未设置）
+    #[serde(default)]
+    pub music_dir: String,
 }
 
 impl Default for GridConfig {
@@ -254,6 +257,7 @@ impl Default for GridConfig {
             language: default_language(),
             visible: true,
             opacity: default_opacity(),
+            music_dir: String::new(),
         }
     }
 }
@@ -507,6 +511,7 @@ mod tests {
         assert_eq!(cfg.language, "zh");
         assert!(cfg.visible);
         assert_eq!(cfg.opacity, 100);
+        assert!(cfg.music_dir.is_empty());
         assert!(cfg.notes.is_empty());
     }
 

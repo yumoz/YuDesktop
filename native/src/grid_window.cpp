@@ -19,8 +19,11 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
+#include <mmsystem.h>
 #include <shellapi.h>
+#include <shlobj.h>
 
+#include <cctype>
 #include <climits>
 #include <algorithm>
 #include <cmath>
@@ -45,6 +48,7 @@ int g_lang = 0;
 YD_GRID_CALLBACK g_event_cb = nullptr;
 YD_GRID_DROP_CALLBACK g_drop_cb = nullptr;
 YD_GRID_RENAME_CALLBACK g_rename_cb = nullptr;
+YD_GRID_MUSIC_DIR_CALLBACK g_music_dir_cb = nullptr;
 
 YD_GRID_THEME g_theme = {90, 140, 220, 34, 110, 165, 240, 185, 245, 249, 255, 245,
                          245, 249, 255, 235, 150, 195, 255, 62};
@@ -62,7 +66,7 @@ int g_title_h = 26;
 int g_edge = 6;
 int g_min_w = 94;
 int g_min_h = 108;
-int g_mini_w = 220;
+int g_collapsed_w = 128;
 int g_font_h = -14;
 int g_item_font_h = -12;
 int g_pad_x = 8;
@@ -77,8 +81,13 @@ int g_handle_grip_len = 26;
 int g_dock_delay_ms = 450;
 int g_title_btn_w = 26;
 
-/* Minimized (collapsed) status panel metrics (scaled). */
-int g_mini_body_h = 164;
+/* Widget sizes at 96 DPI; scaled once at window creation (physical pixels). */
+int g_music_w = 300;
+int g_music_h = 118;
+int g_hw_w = 272;
+int g_hw_h = 196;
+
+/* Hardware info panel (separate widget) metrics (scaled). */
 int g_stat_font_h = -22;
 int g_stat_text_h = 26;
 int g_mini_line_h = 17;
@@ -109,6 +118,7 @@ HFONT g_stat_font = nullptr;
 
 constexpr UINT_PTR YD_TIMER_DOCK = 1;
 constexpr UINT_PTR YD_TIMER_STATUS = 2;
+constexpr UINT_PTR YD_TIMER_MUSIC = 3;
 
 /* Live system stats shown on minimized (collapsed) grids. */
 struct SystemStats {
@@ -161,6 +171,64 @@ struct GridRect {
 /* Stored in client coordinates of the overlay window (virtual screen origin
  * subtracted); converted back when reporting to Rust. */
 std::vector<GridRect> g_grids;
+
+/* Desktop music player widget (separate openable component). */
+struct MusicState {
+    bool open = false;
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+    std::string dir;
+    std::vector<std::string> tracks;
+    std::vector<std::string> names;
+    int index = -1;
+    bool mci_open = false;
+    bool playing = false;
+    bool paused = false;
+    bool loop_one = false;
+    unsigned long long length_ms = 0;
+    unsigned long long pos_ms = 0;
+    double anim = 0.0;
+    int hover = -1; /* 2 play, 3 next, 4 loop, 5 close */
+    /* Edge docking state (same behavior as grids). */
+    int dock = 0; /* 0 none, 1 left, 2 right, 3 top, 4 bottom */
+    double slide = 0.0;
+    double slide_target = 0.0;
+    DWORD leave_tick = 0;
+};
+MusicState g_music;
+
+/* Hardware info widget (only visible when opened separately). */
+struct HwState {
+    bool open = false;
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+    int dock = 0;
+    double slide = 0.0;
+    double slide_target = 0.0;
+    DWORD leave_tick = 0;
+};
+HwState g_hw;
+
+int g_widget_drag = 0; /* 1 music, 2 hardware */
+POINT g_widget_off = {0, 0};
+int g_widget_drag_start_l = 0;
+int g_widget_drag_start_t = 0;
+bool g_widget_drag_moved = false;
+
+/* Widget resize state (shared by music player and hardware info). */
+int g_widget_resize = 0; /* 1 music, 2 hardware */
+int g_widget_resize_flags = 0;
+POINT g_widget_resize_start = {0, 0};
+bool g_widget_resize_moved = false;
+int g_widget_start_l = 0;
+int g_widget_start_t = 0;
+int g_widget_start_r = 0;
+int g_widget_start_b = 0;
+int g_widget_hit_flags = 0;
 
 /* Hover state for item highlight. */
 int g_hover_grid = -1;
@@ -554,9 +622,8 @@ struct MonRect {
     int b;
 };
 
-MonRect monitor_for_rect(const GridRect& g) {
-    RECT rc = {g.left + g_origin_x, g.top + g_origin_y, g.right + g_origin_x,
-               g.bottom + g_origin_y};
+MonRect monitor_for_bounds(int l, int t, int r, int b) {
+    RECT rc = {l + g_origin_x, t + g_origin_y, r + g_origin_x, b + g_origin_y};
     HMONITOR mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi = {};
     mi.cbSize = sizeof(mi);
@@ -565,6 +632,10 @@ MonRect monitor_for_rect(const GridRect& g) {
                 mi.rcMonitor.right - g_origin_x, mi.rcMonitor.bottom - g_origin_y};
     }
     return {0, 0, g_width, g_height};
+}
+
+MonRect monitor_for_rect(const GridRect& g) {
+    return monitor_for_bounds(g.left, g.top, g.right, g.bottom);
 }
 
 BOOL CALLBACK enum_monitor_proc(HMONITOR mon, HDC, LPRECT, LPARAM lparam) {
@@ -643,13 +714,12 @@ void display_rect(const GridRect& g, int* out_l, int* out_t, int* out_r, int* ou
     if (r - l < g_min_w) r = l + g_min_w;
     if (b - t < g_min_h) b = t + g_min_h;
     if (g.collapsed) {
-        /* Minimized: fixed compact status panel (time/date/system stats). */
-        if (r - l < g_mini_w) r = l + g_mini_w;
-        b = t + g_title_h + g_mini_body_h;
+        /* Collapsed grid: a narrow slim bar with title and buttons only. */
+        const int w = std::min(r - l, g_collapsed_w);
         *out_l = l;
         *out_t = t;
-        *out_r = r;
-        *out_b = b;
+        *out_r = l + w;
+        *out_b = t + g_title_h;
         return;
     }
     if (g.dock != 0 && g.slide > 0.0) {
@@ -721,12 +791,20 @@ int detect_edge_dock(const GridRect& g) {
     return 0;
 }
 
-/* Snap a dragged rect to the nearest monitor edge (left/right/top/bottom). */
-int apply_dock_snap(GridRect& g) {
-    const MonRect m = monitor_for_rect(g);
-    const int w = g.right - g.left;
-    const int h = g.bottom - g.top;
-    const int dist[4] = {g.left - m.l, m.r - g.right, g.top - m.t, m.b - g.bottom};
+/* Snap a rect to the nearest monitor edge (left/right/top/bottom). */
+int apply_edge_dock_snap(int* l, int* t, int* r, int* b) {
+    RECT rc = {*l + g_origin_x, *t + g_origin_y, *r + g_origin_x, *b + g_origin_y};
+    HMONITOR mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    MonRect m = {0, 0, g_width, g_height};
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        m = {mi.rcMonitor.left - g_origin_x, mi.rcMonitor.top - g_origin_y,
+             mi.rcMonitor.right - g_origin_x, mi.rcMonitor.bottom - g_origin_y};
+    }
+    const int w = *r - *l;
+    const int h = *b - *t;
+    const int dist[4] = {*l - m.l, m.r - *r, *t - m.t, m.b - *b};
     int best = g_dock_snap + 1;
     int dock = 0;
     for (int i = 0; i < 4; ++i) {
@@ -738,25 +816,29 @@ int apply_dock_snap(GridRect& g) {
     }
     switch (dock) {
         case 1:
-            g.left = m.l;
-            g.right = g.left + w;
+            *l = m.l;
+            *r = *l + w;
             break;
         case 2:
-            g.right = m.r;
-            g.left = g.right - w;
+            *r = m.r;
+            *l = *r - w;
             break;
         case 3:
-            g.top = m.t;
-            g.bottom = g.top + h;
+            *t = m.t;
+            *b = *t + h;
             break;
         case 4:
-            g.bottom = m.b;
-            g.top = g.bottom - h;
+            *b = m.b;
+            *t = *b - h;
             break;
         default:
             break;
     }
     return dock;
+}
+
+int apply_dock_snap(GridRect& g) {
+    return apply_edge_dock_snap(&g.left, &g.top, &g.right, &g.bottom);
 }
 
 /* ---- item layout ---- */
@@ -929,14 +1011,7 @@ void update_system_stats() {
 
 void ensure_status_timer() {
     if (!g_grid_hwnd) return;
-    bool any = false;
-    for (const auto& g : g_grids) {
-        if (g.collapsed) {
-            any = true;
-            break;
-        }
-    }
-    if (any) {
+    if (g_hw.open) {
         update_system_stats();
         SetTimer(g_grid_hwnd, YD_TIMER_STATUS, 1000, nullptr);
     } else {
@@ -1072,6 +1147,681 @@ void draw_status_panel(int l, int t, int r, int b) {
     }
 }
 
+/* ---- desktop widgets: music player + hardware info ---- */
+
+void render();
+void ensure_dock_timer();
+
+int wsc(int v) { return static_cast<int>(v * g_ui_scale + 0.5); }
+
+/* Visible rect of a widget: a docked one shrinks toward its docked edge as slide -> 1. */
+void widget_display_rect(int l0, int t0, int r0, int b0, int dock, double slide, int* out_l,
+                         int* out_t, int* out_r, int* out_b) {
+    int l = l0;
+    int t = t0;
+    int r = r0;
+    int b = b0;
+    if (dock != 0 && slide > 0.0) {
+        const int w = r - l;
+        const int h = b - t;
+        const double s = std::clamp(slide, 0.0, 1.0);
+        switch (dock) {
+            case 1: {
+                const int nw = std::min(
+                    w, std::max(g_handle_w,
+                                static_cast<int>(std::lround(w - s * (w - g_handle_w)))));
+                r = l + nw;
+                break;
+            }
+            case 2: {
+                const int nw = std::min(
+                    w, std::max(g_handle_w,
+                                static_cast<int>(std::lround(w - s * (w - g_handle_w)))));
+                l = r - nw;
+                break;
+            }
+            case 3: {
+                const int nh = std::min(
+                    h, std::max(g_handle_h,
+                                static_cast<int>(std::lround(h - s * (h - g_handle_h)))));
+                b = t + nh;
+                break;
+            }
+            case 4: {
+                const int nh = std::min(
+                    h, std::max(g_handle_h,
+                                static_cast<int>(std::lround(h - s * (h - g_handle_h)))));
+                t = b - nh;
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    *out_l = l;
+    *out_t = t;
+    *out_r = r;
+    *out_b = b;
+}
+
+/* Alignment targets for widget drag/resize: grids, notes, other widget, monitor. */
+void collect_widget_align_targets(int skip, std::vector<ydalign::Rect>& targets) {
+    targets.clear();
+    targets.reserve(g_grids.size() + g_note_rects.size() + 2);
+    for (const auto& g : g_grids) {
+        int tl, tt, tr, tb;
+        display_rect(g, &tl, &tt, &tr, &tb);
+        targets.push_back({tl, tt, tr, tb});
+    }
+    for (const auto& nr : g_note_rects) targets.push_back(nr);
+    if (skip != 1 && g_music.open) {
+        int l, t, r, b;
+        widget_display_rect(g_music.left, g_music.top, g_music.right, g_music.bottom, g_music.dock,
+                            g_music.slide, &l, &t, &r, &b);
+        targets.push_back({l, t, r, b});
+    }
+    if (skip != 2 && g_hw.open) {
+        int l, t, r, b;
+        widget_display_rect(g_hw.left, g_hw.top, g_hw.right, g_hw.bottom, g_hw.dock, g_hw.slide, &l,
+                            &t, &r, &b);
+        targets.push_back({l, t, r, b});
+    }
+}
+
+struct MusicLayout {
+    RECT menu;
+    RECT play;
+    RECT next;
+    RECT loop;
+    RECT progress;
+    RECT equalizer;
+    int track_y;
+    int track_h;
+    int time_y;
+    int time_h;
+};
+
+MusicLayout music_layout(int l, int t, int r, int b) {
+    (void)b;
+    MusicLayout m = {};
+    const int margin = wsc(10);
+    m.menu = {r - g_title_btn_w, t, r, t + g_title_h};
+    m.track_y = t + g_title_h + wsc(4);
+    m.track_h = wsc(18);
+    m.progress = {l + margin, t + g_title_h + wsc(26), r - margin,
+                  t + g_title_h + wsc(26) + wsc(4)};
+    m.time_y = t + g_title_h + wsc(32);
+    m.time_h = wsc(14);
+    const int by = t + g_title_h + wsc(48);
+    const int bh = wsc(30);
+    m.play = {l + margin, by, l + margin + wsc(62), by + bh};
+    m.next = {m.play.right + wsc(4), by, m.play.right + wsc(4) + wsc(44), by + bh};
+    m.loop = {m.next.right + wsc(4), by, m.next.right + wsc(4) + wsc(50), by + bh};
+    m.equalizer = {m.loop.right + wsc(6), by, r - margin, by + bh};
+    return m;
+}
+
+std::string fmt_mmss(unsigned long long ms) {
+    const unsigned long long total_s = ms / 1000ULL;
+    char buf[32] = {0};
+    snprintf(buf, sizeof(buf), "%02llu:%02llu", total_s / 60ULL, total_s % 60ULL);
+    return std::string(buf);
+}
+
+bool mci_ok(const std::wstring& cmd) {
+    return mciSendStringW(cmd.c_str(), nullptr, 0, nullptr) == 0;
+}
+
+std::wstring mci_query(const std::wstring& cmd) {
+    wchar_t buf[256] = {0};
+    if (mciSendStringW(cmd.c_str(), buf, 255, nullptr) != 0) return std::wstring();
+    return std::wstring(buf);
+}
+
+void music_close_track() {
+    if (g_music.mci_open) {
+        mci_ok(L"stop ydmusic");
+        mci_ok(L"close ydmusic");
+    }
+    g_music.mci_open = false;
+    g_music.playing = false;
+    g_music.paused = false;
+    g_music.length_ms = 0;
+    g_music.pos_ms = 0;
+}
+
+void music_scan() {
+    g_music.tracks.clear();
+    g_music.names.clear();
+    if (g_music.dir.empty()) {
+        g_music.index = -1;
+        return;
+    }
+    std::wstring base = utf8_to_wide(g_music.dir);
+    while (!base.empty() && (base.back() == L'\\' || base.back() == L'/')) base.pop_back();
+    const std::wstring pattern = base + L"\\*";
+    WIN32_FIND_DATAW fd = {};
+    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            std::wstring name = fd.cFileName;
+            const size_t dot = name.rfind(L'.');
+            std::wstring ext = dot == std::wstring::npos ? L"" : name.substr(dot);
+            for (auto& c : ext) c = static_cast<wchar_t>(towlower(c));
+            if (ext == L".mp3" || ext == L".wav" || ext == L".wma") {
+                g_music.tracks.push_back(wide_to_utf8(base + L"\\" + name));
+                g_music.names.push_back(wide_to_utf8(name));
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    std::vector<size_t> order(g_music.names.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [](size_t a, size_t b) {
+        const std::string& x = g_music.names[a];
+        const std::string& y = g_music.names[b];
+        const size_t n = std::min(x.size(), y.size());
+        for (size_t i = 0; i < n; ++i) {
+            const unsigned char cx =
+                static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(x[i])));
+            const unsigned char cy =
+                static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(y[i])));
+            if (cx != cy) return cx < cy;
+        }
+        return x.size() < y.size();
+    });
+    std::vector<std::string> nt;
+    std::vector<std::string> nn;
+    nt.reserve(order.size());
+    nn.reserve(order.size());
+    for (size_t i : order) {
+        nt.push_back(g_music.tracks[i]);
+        nn.push_back(g_music.names[i]);
+    }
+    g_music.tracks.swap(nt);
+    g_music.names.swap(nn);
+    if (g_music.index >= static_cast<int>(g_music.tracks.size())) {
+        g_music.index = g_music.tracks.empty() ? -1 : 0;
+    }
+}
+
+bool music_open_file(int idx) {
+    const int n = static_cast<int>(g_music.tracks.size());
+    if (idx < 0 || idx >= n) return false;
+    music_close_track();
+    const std::wstring wpath = utf8_to_wide(g_music.tracks[static_cast<size_t>(idx)]);
+    bool ok = mci_ok(L"open \"" + wpath + L"\" alias ydmusic");
+    if (!ok) ok = mci_ok(L"open \"" + wpath + L"\" type mpegvideo alias ydmusic");
+    if (!ok) ok = mci_ok(L"open \"" + wpath + L"\" type waveaudio alias ydmusic");
+    if (!ok) {
+        g_music.index = idx;
+        return false;
+    }
+    g_music.mci_open = true;
+    g_music.index = idx;
+    const std::wstring len = mci_query(L"status ydmusic length");
+    g_music.length_ms = len.empty() ? 0ULL : _wcstoui64(len.c_str(), nullptr, 10);
+    g_music.pos_ms = 0;
+    return true;
+}
+
+bool music_play_from(int start) {
+    const int n = static_cast<int>(g_music.tracks.size());
+    if (n <= 0) return false;
+    for (int k = 0; k < n; ++k) {
+        const int i = ((start + k) % n + n) % n;
+        if (music_open_file(i)) {
+            mci_ok(L"play ydmusic");
+            g_music.playing = true;
+            g_music.paused = false;
+            return true;
+        }
+    }
+    g_music.playing = false;
+    g_music.paused = false;
+    return false;
+}
+
+void music_play_pause() {
+    if (g_music.tracks.empty()) {
+        music_scan();
+        if (g_music.tracks.empty()) return;
+    }
+    if (!g_music.mci_open) {
+        music_play_from(g_music.index >= 0 ? g_music.index : 0);
+        return;
+    }
+    if (g_music.playing && !g_music.paused) {
+        mci_ok(L"pause ydmusic");
+        g_music.paused = true;
+        const std::wstring pos = mci_query(L"status ydmusic position");
+        if (!pos.empty()) g_music.pos_ms = _wcstoui64(pos.c_str(), nullptr, 10);
+    } else if (g_music.paused) {
+        mci_ok(L"resume ydmusic");
+        g_music.paused = false;
+        g_music.playing = true;
+    } else {
+        mci_ok(L"play ydmusic");
+        g_music.playing = true;
+        g_music.paused = false;
+    }
+}
+
+void music_next() {
+    if (g_music.tracks.empty()) music_scan();
+    const int n = static_cast<int>(g_music.tracks.size());
+    if (n <= 0) return;
+    const int start = g_music.index >= 0 ? (g_music.index + 1) % n : 0;
+    music_play_from(start);
+}
+
+void music_tick() {
+    if (!g_music.open) return;
+    g_music.anim += 0.22;
+    if (g_music.mci_open && g_music.playing && !g_music.paused) {
+        const std::wstring mode = mci_query(L"status ydmusic mode");
+        if (_wcsicmp(mode.c_str(), L"stopped") == 0) {
+            if (g_music.loop_one) {
+                mci_ok(L"seek ydmusic to start");
+                mci_ok(L"play ydmusic");
+                g_music.pos_ms = 0;
+            } else {
+                music_next();
+            }
+        } else {
+            const std::wstring pos = mci_query(L"status ydmusic position");
+            if (!pos.empty()) g_music.pos_ms = _wcstoui64(pos.c_str(), nullptr, 10);
+        }
+    }
+    render();
+}
+
+void ensure_music_timer() {
+    if (!g_grid_hwnd) return;
+    if (g_music.open) {
+        SetTimer(g_grid_hwnd, YD_TIMER_MUSIC, 100, nullptr);
+    } else {
+        KillTimer(g_grid_hwnd, YD_TIMER_MUSIC);
+    }
+}
+
+void layout_music_widget() {
+    g_music.left = std::max(wsc(16), g_width - g_music_w - wsc(36));
+    g_music.top = std::max(wsc(16), g_height - g_music_h - wsc(96));
+    g_music.right = g_music.left + g_music_w;
+    g_music.bottom = g_music.top + g_music_h;
+}
+
+void layout_hw_widget() {
+    g_hw.left = std::max(wsc(16), g_width - g_hw_w - wsc(36));
+    g_hw.top = std::max(wsc(16), (g_height - g_hw_h) / 3);
+    g_hw.right = g_hw.left + g_hw_w;
+    g_hw.bottom = g_hw.top + g_hw_h;
+}
+
+void open_music_widget() {
+    if (!g_music.open) {
+        g_music.open = true;
+        g_music.dock = 0;
+        g_music.slide = 0.0;
+        g_music.slide_target = 0.0;
+        g_music.leave_tick = 0;
+        layout_music_widget();
+        music_scan();
+        ensure_music_timer();
+        ensure_dock_timer();
+    }
+    render();
+}
+
+void close_music_widget() {
+    if (g_music.mci_open) music_close_track();
+    g_music.open = false;
+    g_music.hover = -1;
+    g_music.dock = 0;
+    g_music.slide = 0.0;
+    g_music.slide_target = 0.0;
+    g_music.leave_tick = 0;
+    if (g_widget_drag == 1) g_widget_drag = 0;
+    ensure_music_timer();
+    ensure_dock_timer();
+    render();
+}
+
+void toggle_music_widget() {
+    if (g_music.open) {
+        close_music_widget();
+    } else {
+        open_music_widget();
+    }
+}
+
+void browse_music_dir_from_widget() {
+    BROWSEINFOW bi = {};
+    bi.hwndOwner = g_grid_hwnd;
+    bi.lpszTitle = L"YuDesktop";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return;
+    wchar_t path[MAX_PATH] = {0};
+    if (SHGetPathFromIDListW(pidl, path) && path[0] && g_music_dir_cb) {
+        const std::string utf8 = wide_to_utf8(path);
+        g_music_dir_cb(utf8.c_str());
+    }
+    ILFree(pidl);
+}
+
+void show_music_menu() {
+    const bool en = g_lang == 1;
+    HMENU menu = CreatePopupMenu();
+    std::wstring dir_w = utf8_to_wide(g_music.dir);
+    if (dir_w.empty()) dir_w = en ? L"(no music source)" : L"（未设置音乐来源）";
+    AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, dir_w.c_str());
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 1, en ? L"Choose music folder..." : L"设置音乐来源...");
+    AppendMenuW(menu, MF_STRING, 2, en ? L"Open settings" : L"打开设置");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 3, en ? L"Close player" : L"关闭播放器");
+
+    POINT pt;
+    GetCursorPos(&pt);
+    SetForegroundWindow(g_grid_hwnd);
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0,
+                             g_grid_hwnd, nullptr);
+    PostMessageW(g_grid_hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    if (cmd == 1) {
+        browse_music_dir_from_widget();
+    } else if (cmd == 2) {
+        if (g_event_cb) g_event_cb(11, 0, 0, 0, 0, 0);
+    } else if (cmd == 3) {
+        close_music_widget();
+    }
+}
+
+void open_hw_widget() {
+    if (!g_hw.open) {
+        g_hw.open = true;
+        g_hw.dock = 0;
+        g_hw.slide = 0.0;
+        g_hw.slide_target = 0.0;
+        g_hw.leave_tick = 0;
+        layout_hw_widget();
+        update_system_stats();
+        ensure_dock_timer();
+    }
+    ensure_status_timer();
+    render();
+}
+
+void close_hw_widget() {
+    g_hw.open = false;
+    g_hw.dock = 0;
+    g_hw.slide = 0.0;
+    g_hw.slide_target = 0.0;
+    g_hw.leave_tick = 0;
+    if (g_widget_drag == 2) g_widget_drag = 0;
+    ensure_status_timer();
+    ensure_dock_timer();
+    render();
+}
+
+void toggle_hw_widget() {
+    if (g_hw.open) {
+        close_hw_widget();
+    } else {
+        open_hw_widget();
+    }
+}
+
+void draw_widget_frame(int l, int t, int r, int b) {
+    const double rad = std::clamp(g_radius, 0.0, std::min((r - l) * 0.5, (b - t) * 0.5));
+    const int bg_a = std::clamp(g_theme.fill_a + 90, 180, 236);
+    fill_round_rect(g_bits, g_width, g_height, l, t, r, b, rad, g_theme.fill_r, g_theme.fill_g,
+                    g_theme.fill_b, bg_a);
+    stroke_round_rect(g_bits, g_width, g_height, l, t, r, b, rad, 1.6, g_theme.border_r,
+                      g_theme.border_g, g_theme.border_b, std::max(g_theme.border_a, 195));
+}
+
+void draw_widget_grip(int l, int t, int r, int b, int dock) {
+    const bool vertical = (dock == 1 || dock == 2);
+    const int cx = (l + r) / 2;
+    const int cy = (t + b) / 2;
+    if (vertical) {
+        const int hw = std::max(1, g_handle_grip / 2);
+        const int hh = g_handle_grip_len / 2;
+        fill_round_rect(g_bits, g_width, g_height, cx - hw, cy - hh, cx + hw, cy + hh, hw, 255,
+                        255, 255, 210);
+    } else {
+        const int hw = g_handle_grip_len / 2;
+        const int hh = std::max(1, g_handle_grip / 2);
+        fill_round_rect(g_bits, g_width, g_height, cx - hw, cy - hh, cx + hw, cy + hh, hh, 255,
+                        255, 255, 210);
+    }
+}
+
+void draw_music_button(const RECT& rc, const char* label, int kind, bool hovered, HFONT font) {
+    /* kind: 0 secondary, 1 primary (play), 2 active (loop on) */
+    int cr = 255, cg = 255, cb = 255, ca = 46;
+    int tr = g_theme.text_r, tg = g_theme.text_g, tb = g_theme.text_b, ta = g_theme.text_a;
+    if (kind == 1) {
+        cr = hovered ? 130 : 104;
+        cg = hovered ? 200 : 172;
+        cb = 255;
+        ca = 238;
+        tr = tg = tb = 255;
+        ta = 245;
+    } else if (kind == 2) {
+        cr = hovered ? 96 : 74;
+        cg = hovered ? 232 : 210;
+        cb = hovered ? 140 : 118;
+        ca = 235;
+        tr = tg = tb = 255;
+        ta = 245;
+    } else if (hovered) {
+        cr = 255;
+        cg = 255;
+        cb = 255;
+        ca = 82;
+    }
+    const double rad = std::min((rc.bottom - rc.top) * 0.5, 9.0 * g_ui_scale);
+    fill_round_rect(g_bits, g_width, g_height, rc.left, rc.top, rc.right, rc.bottom, rad, cr, cg,
+                    cb, ca);
+    draw_text_clipped(g_bits, g_width, g_height, rc.left, rc.top + 1, label, tr, tg, tb, ta,
+                      rc.right - rc.left, rc.bottom - rc.top - 2, true, font);
+}
+
+void draw_music_widget() {
+    if (!g_music.open) return;
+    int l, t, r, b;
+    widget_display_rect(g_music.left, g_music.top, g_music.right, g_music.bottom, g_music.dock,
+                        g_music.slide, &l, &t, &r, &b);
+    draw_widget_frame(l, t, r, b);
+    if (g_music.dock != 0 && g_music.slide > 0.55) {
+        draw_widget_grip(l, t, r, b, g_music.dock);
+        return;
+    }
+    const bool en = g_lang == 1;
+    const MusicLayout m = music_layout(l, t, r, b);
+
+    const int title_x = l + g_pad_x + 2;
+    const int title_w = (m.menu.left - title_x) - 4;
+    draw_text_clipped(g_bits, g_width, g_height, title_x, t + g_pad_y,
+                      en ? "Music player" : "音乐播放器", g_theme.title_r, g_theme.title_g,
+                      g_theme.title_b, g_theme.title_a, title_w, g_title_h - 2 * g_pad_y, false,
+                      g_title_font);
+    draw_text_clipped(g_bits, g_width, g_height, m.menu.left, t + 2, "\xE2\x9A\x99",
+                      g_theme.title_r, g_theme.title_g, g_theme.title_b,
+                      g_music.hover == 5 ? 255 : g_theme.title_a, g_title_btn_w, g_title_h - 4,
+                      true, g_symbol_font);
+
+    std::string line;
+    if (g_music.dir.empty()) {
+        line = en ? "Set music folder in Settings" : "请在设置中配置音乐目录";
+    } else if (g_music.tracks.empty()) {
+        line = en ? "No playable music in folder" : "目录中没有可播放的音乐";
+    } else {
+        const int idx = g_music.index >= 0 ? g_music.index
+                                           : 0;
+        char num[32] = {0};
+        snprintf(num, sizeof(num), "%d/%d  ", idx + 1,
+                 static_cast<int>(g_music.tracks.size()));
+        line = std::string(num) + g_music.names[static_cast<size_t>(idx)];
+    }
+    draw_text_clipped(g_bits, g_width, g_height, l + wsc(12), m.track_y, line.c_str(),
+                      g_theme.text_r, g_theme.text_g, g_theme.text_b, g_theme.text_a,
+                      (r - l) - wsc(24), m.track_h, false, g_item_font);
+
+    /* Progress bar */
+    fill_round_rect(g_bits, g_width, g_height, m.progress.left, m.progress.top,
+                    m.progress.right, m.progress.bottom, 2.0, 255, 255, 255, 60);
+    double frac = 0.0;
+    if (g_music.length_ms > 0) {
+        frac = static_cast<double>(g_music.pos_ms) / static_cast<double>(g_music.length_ms);
+    }
+    frac = std::clamp(frac, 0.0, 1.0);
+    const int fill_w =
+        static_cast<int>(std::lround((m.progress.right - m.progress.left) * frac));
+    if (fill_w > 1) {
+        fill_round_rect(g_bits, g_width, g_height, m.progress.left, m.progress.top,
+                        m.progress.left + fill_w, m.progress.bottom, 2.0, 110, 190, 255, 240);
+    }
+
+    const std::string time_text = fmt_mmss(g_music.pos_ms) + " / " + fmt_mmss(g_music.length_ms);
+    draw_text_clipped(g_bits, g_width, g_height, l + wsc(12), m.time_y, time_text.c_str(),
+                      g_theme.text_r, g_theme.text_g, g_theme.text_b, g_theme.text_a,
+                      (r - l) - wsc(24), m.time_h, false, g_item_font);
+
+    const bool playing_now = g_music.playing && !g_music.paused;
+    draw_music_button(m.play, playing_now ? "II" : "\xE2\x96\xB6", 1, g_music.hover == 2,
+                      g_symbol_font);
+    draw_music_button(m.next, "\xE2\x96\xB6|", 0, g_music.hover == 3, g_symbol_font);
+    draw_music_button(m.loop, en ? "Loop" : "单曲", g_music.loop_one ? 2 : 0, g_music.hover == 4,
+                      g_item_font);
+
+    /* Animated equalizer bars while playing */
+    static const int kBarColors[5][3] = {{104, 200, 255},
+                                         {140, 170, 255},
+                                         {192, 132, 252},
+                                         {244, 114, 182},
+                                         {255, 176, 96}};
+    const int eq_w = m.equalizer.right - m.equalizer.left;
+    const int eq_h = m.equalizer.bottom - m.equalizer.top;
+    if (eq_w > 20 && eq_h > 8) {
+        const int bars = 5;
+        const int gap = wsc(3);
+        const int bar_w = std::max(2, (eq_w - gap * (bars - 1)) / bars);
+        for (int i = 0; i < bars; ++i) {
+            double factor = 0.16;
+            if (playing_now) {
+                const double wave =
+                    0.5 + 0.5 * std::sin(g_music.anim * (0.75 + 0.18 * i) + i * 1.35);
+                const double wave2 = 0.5 + 0.5 * std::sin(g_music.anim * 1.9 + i * 0.6);
+                factor = 0.22 + 0.78 * std::clamp(wave * 0.65 + wave2 * 0.35, 0.0, 1.0);
+            }
+            const int bh = std::max(wsc(3), static_cast<int>(std::lround(eq_h * factor)));
+            const int x = m.equalizer.left + i * (bar_w + gap);
+            const int y = m.equalizer.bottom - bh;
+            const int a = playing_now ? 235 : 110;
+            fill_round_rect(g_bits, g_width, g_height, x, y, x + bar_w, m.equalizer.bottom,
+                            bar_w * 0.5, kBarColors[i][0], kBarColors[i][1], kBarColors[i][2],
+                            a);
+        }
+    }
+}
+
+void draw_hw_widget() {
+    if (!g_hw.open) return;
+    int l, t, r, b;
+    widget_display_rect(g_hw.left, g_hw.top, g_hw.right, g_hw.bottom, g_hw.dock, g_hw.slide, &l,
+                        &t, &r, &b);
+    draw_widget_frame(l, t, r, b);
+    if (g_hw.dock != 0 && g_hw.slide > 0.55) {
+        draw_widget_grip(l, t, r, b, g_hw.dock);
+        return;
+    }
+    const bool en = g_lang == 1;
+    const int title_x = l + g_pad_x + 2;
+    const int title_w = (r - g_title_btn_w - title_x) - 4;
+    draw_text_clipped(g_bits, g_width, g_height, title_x, t + g_pad_y,
+                      en ? "Hardware info" : "硬件信息", g_theme.title_r, g_theme.title_g,
+                      g_theme.title_b, g_theme.title_a, title_w, g_title_h - 2 * g_pad_y, false,
+                      g_title_font);
+    draw_text_clipped(g_bits, g_width, g_height, r - g_title_btn_w, t + 2, "\xC3\x97",
+                      g_theme.title_r, g_theme.title_g, g_theme.title_b, g_theme.title_a,
+                      g_title_btn_w, g_title_h - 4, true, g_symbol_font);
+    draw_status_panel(l, t, r, b);
+}
+
+enum WidgetHit {
+    WH_NONE = 0,
+    WH_MUSIC_BODY,
+    WH_MUSIC_TITLE,
+    WH_MUSIC_MENU,
+    WH_MUSIC_PLAY,
+    WH_MUSIC_NEXT,
+    WH_MUSIC_LOOP,
+    WH_MUSIC_RESIZE,
+    WH_HW_BODY,
+    WH_HW_TITLE,
+    WH_HW_CLOSE,
+    WH_HW_RESIZE,
+};
+
+bool pt_in_rect(const RECT& rc, int x, int y) {
+    return x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom;
+}
+
+WidgetHit widget_hit(int x, int y) {
+    g_widget_hit_flags = 0;
+    if (g_music.open) {
+        int l, t, r, b;
+        widget_display_rect(g_music.left, g_music.top, g_music.right, g_music.bottom, g_music.dock,
+                            g_music.slide, &l, &t, &r, &b);
+        if (x >= l && x < r && y >= t && y < b) {
+            if (g_music.dock != 0 && g_music.slide > 0.55) return WH_MUSIC_BODY;
+            const MusicLayout m = music_layout(l, t, r, b);
+            if (pt_in_rect(m.menu, x, y)) return WH_MUSIC_MENU;
+            if (pt_in_rect(m.play, x, y)) return WH_MUSIC_PLAY;
+            if (pt_in_rect(m.next, x, y)) return WH_MUSIC_NEXT;
+            if (pt_in_rect(m.loop, x, y)) return WH_MUSIC_LOOP;
+            int flags = 0;
+            if (x - l <= g_edge) flags |= 1;
+            if (r - x <= g_edge) flags |= 2;
+            if (y - t <= g_edge) flags |= 4;
+            if (b - y <= g_edge) flags |= 8;
+            if (flags != 0) {
+                g_widget_hit_flags = flags;
+                return WH_MUSIC_RESIZE;
+            }
+            if (y < t + g_title_h) return WH_MUSIC_TITLE;
+            return WH_MUSIC_BODY;
+        }
+    }
+    if (g_hw.open) {
+        int l, t, r, b;
+        widget_display_rect(g_hw.left, g_hw.top, g_hw.right, g_hw.bottom, g_hw.dock, g_hw.slide,
+                            &l, &t, &r, &b);
+        if (x >= l && x < r && y >= t && y < b) {
+            if (g_hw.dock != 0 && g_hw.slide > 0.55) return WH_HW_BODY;
+            if (x >= r - g_title_btn_w && y < t + g_title_h) return WH_HW_CLOSE;
+            int flags = 0;
+            if (x - l <= g_edge) flags |= 1;
+            if (r - x <= g_edge) flags |= 2;
+            if (y - t <= g_edge) flags |= 4;
+            if (b - y <= g_edge) flags |= 8;
+            if (flags != 0) {
+                g_widget_hit_flags = flags;
+                return WH_HW_RESIZE;
+            }
+            if (y < t + g_title_h) return WH_HW_TITLE;
+            return WH_HW_BODY;
+        }
+    }
+    return WH_NONE;
+}
+
 /* Render all grids into the layered window using UpdateLayeredWindow. */
 void render() {
     if (!g_grid_hwnd || !g_mem_dc || !g_bits || g_width <= 0 || g_height <= 0) return;
@@ -1136,9 +1886,7 @@ void render() {
                               g_theme.title_r, g_theme.title_g, g_theme.title_b,
                               g_theme.title_a, btn_w, g_title_h - 4, true, g_symbol_font);
 
-            if (g.collapsed) {
-                draw_status_panel(l, t, r, b);
-            } else {
+            {
                 const int count = static_cast<int>(g.items.size());
                 for (int ii = 0; ii < count; ++ii) {
                     int cx = 0, cy = 0;
@@ -1183,6 +1931,10 @@ void render() {
             }
         }
     }
+
+    /* Floating desktop widgets run on top of the grids. */
+    draw_hw_widget();
+    draw_music_widget();
 
     /* Alignment guide lines while dragging a grid or note. */
     if (g_guide_v != INT_MIN && g_guide_v >= 0 && g_guide_v < g_width) {
@@ -1382,6 +2134,10 @@ void show_grid_menu(int index, int item, POINT cursor) {
 
     AppendMenuW(menu, MF_STRING, 1, en ? L"New grid" : L"新建格子");
     AppendMenuW(menu, MF_STRING, 5, en ? L"New note" : L"新建便签");
+    AppendMenuW(menu, MF_STRING | (g_music.open ? MF_CHECKED : 0), 8,
+                en ? L"Music player" : L"音乐播放器");
+    AppendMenuW(menu, MF_STRING | (g_hw.open ? MF_CHECKED : 0), 9,
+                en ? L"Hardware info" : L"硬件信息");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(appearance),
                 en ? L"Appearance" : L"外观");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sort_menu),
@@ -1399,6 +2155,14 @@ void show_grid_menu(int index, int item, POINT cursor) {
                              cursor.y, 0, g_grid_hwnd, nullptr);
     PostMessageW(g_grid_hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
+    if (cmd == 8) {
+        toggle_music_widget();
+        return;
+    }
+    if (cmd == 9) {
+        toggle_hw_widget();
+        return;
+    }
     if (cmd <= 0 || !g_event_cb) return;
     if (cmd >= 100 && cmd < 106) {
         g_event_cb(15, cmd - 100, 0, 0, 0, 0);
@@ -1451,7 +2215,7 @@ void show_grid_menu(int index, int item, POINT cursor) {
 
 void ensure_dock_timer() {
     if (!g_grid_hwnd) return;
-    bool any = false;
+    bool any = (g_music.open && g_music.dock != 0) || (g_hw.open && g_hw.dock != 0);
     for (const auto& g : g_grids) {
         if (g.dock != 0) {
             any = true;
@@ -1527,6 +2291,55 @@ void dock_tick() {
             changed = true;
         }
     }
+    auto tick_widget = [&](bool is_open, bool dragging, int dock, int l0, int t0, int r0, int b0,
+                           double* slide, double* slide_target, DWORD* leave_tick) {
+        if (!is_open || dock == 0) return;
+        any_dock = true;
+        if (dragging) {
+            *leave_tick = 0;
+            *slide_target = 0.0;
+            return;
+        }
+        int l, t, r, b;
+        widget_display_rect(l0, t0, r0, b0, dock, *slide, &l, &t, &r, &b);
+        if (*slide > 0.5) {
+            const int band = std::max(g_handle_w, g_handle_h) + g_edge * 2;
+            if (dock == 1) {
+                r = std::max(r, l + band);
+            } else if (dock == 2) {
+                l = std::min(l, r - band);
+            } else if (dock == 3) {
+                b = std::max(b, t + band);
+            } else if (dock == 4) {
+                t = std::min(t, b - band);
+            }
+        }
+        const bool over = (cx >= l && cx < r && cy >= t && cy < b);
+        if (over) {
+            *leave_tick = 0;
+            *slide_target = 0.0;
+        } else if (*slide_target == 0.0) {
+            if (*leave_tick == 0) {
+                *leave_tick = now;
+            } else if (now - *leave_tick >= static_cast<DWORD>(g_dock_delay_ms)) {
+                *slide_target = 1.0;
+            }
+        }
+        if (*slide != *slide_target) {
+            const double step = 0.16;
+            if (*slide < *slide_target) {
+                *slide = std::min(*slide_target, *slide + step);
+            } else {
+                *slide = std::max(*slide_target, *slide - step);
+            }
+            changed = true;
+        }
+    };
+    tick_widget(g_music.open, g_widget_drag == 1, g_music.dock, g_music.left, g_music.top,
+                g_music.right, g_music.bottom, &g_music.slide, &g_music.slide_target,
+                &g_music.leave_tick);
+    tick_widget(g_hw.open, g_widget_drag == 2, g_hw.dock, g_hw.left, g_hw.top, g_hw.right,
+                g_hw.bottom, &g_hw.slide, &g_hw.slide_target, &g_hw.leave_tick);
     if (changed) render();
     if (!any_dock) KillTimer(g_grid_hwnd, YD_TIMER_DOCK);
 }
@@ -1551,17 +2364,42 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                 render();
                 return 0;
             }
+            if (wparam == YD_TIMER_MUSIC) {
+                music_tick();
+                return 0;
+            }
             break;
         case WM_NCHITTEST: {
             POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
             int cx = 0, cy = 0;
             point_to_client(pt, &cx, &cy);
+            if (widget_hit(cx, cy) != WH_NONE) return HTCLIENT;
             int idx = -1, flags = 0;
             int zone = classify(cx, cy, &idx, &flags);
             return zone == ZONE_NONE ? HTTRANSPARENT : HTCLIENT;
         }
         case WM_SETCURSOR: {
             if (LOWORD(lparam) == HTCLIENT) {
+                if (g_widget_resize != 0) {
+                    const bool left = (g_widget_resize_flags & 1) != 0;
+                    const bool right = (g_widget_resize_flags & 2) != 0;
+                    const bool top = (g_widget_resize_flags & 4) != 0;
+                    const bool bottom = (g_widget_resize_flags & 8) != 0;
+                    LPCWSTR cur = MAKEINTRESOURCEW(32646);
+                    if ((left || right) && (top || bottom)) {
+                        cur = MAKEINTRESOURCEW((left && top) || (right && bottom) ? 32642 : 32643);
+                    } else if (left || right) {
+                        cur = MAKEINTRESOURCEW(32644);
+                    } else if (top || bottom) {
+                        cur = MAKEINTRESOURCEW(32645);
+                    }
+                    SetCursor(LoadCursorW(nullptr, cur));
+                    return TRUE;
+                }
+                if (g_widget_drag != 0) {
+                    SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32646)));
+                    return TRUE;
+                }
                 if (g_drag_idx >= 0) {
                     LPCWSTR drag_cursor = MAKEINTRESOURCEW(32646); /* IDC_SIZEALL */
                     if (g_drag_mode == ZONE_RESIZE) {
@@ -1586,6 +2424,34 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                 GetCursorPos(&pt);
                 int cx = 0, cy = 0;
                 point_to_client(pt, &cx, &cy);
+                const WidgetHit wh = widget_hit(cx, cy);
+                if (wh != WH_NONE) {
+                    LPCWSTR cur = MAKEINTRESOURCEW(32512); /* IDC_ARROW */
+                    const bool hidden_strip =
+                        (wh == WH_MUSIC_BODY && g_music.slide > 0.05) ||
+                        (wh == WH_HW_BODY && g_hw.slide > 0.05);
+                    if (wh == WH_MUSIC_RESIZE || wh == WH_HW_RESIZE) {
+                        const int f = g_widget_hit_flags;
+                        const bool left = (f & 1) != 0;
+                        const bool right = (f & 2) != 0;
+                        const bool top = (f & 4) != 0;
+                        const bool bottom = (f & 8) != 0;
+                        if ((left || right) && (top || bottom)) {
+                            cur = MAKEINTRESOURCEW((left && top) || (right && bottom) ? 32642
+                                                                                        : 32643);
+                        } else if (left || right) {
+                            cur = MAKEINTRESOURCEW(32644);
+                        } else if (top || bottom) {
+                            cur = MAKEINTRESOURCEW(32645);
+                        }
+                    } else if (wh == WH_MUSIC_TITLE || wh == WH_HW_TITLE) {
+                        cur = MAKEINTRESOURCEW(32646); /* IDC_SIZEALL */
+                    } else if (hidden_strip || (wh != WH_MUSIC_BODY && wh != WH_HW_BODY)) {
+                        cur = MAKEINTRESOURCEW(32649); /* IDC_HAND */
+                    }
+                    SetCursor(LoadCursorW(nullptr, cur));
+                    return TRUE;
+                }
                 int idx = -1, flags = 0;
                 int zone = classify(cx, cy, &idx, &flags);
                 LPCWSTR cursor_id = MAKEINTRESOURCEW(32512); /* IDC_ARROW */
@@ -1617,6 +2483,102 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         case WM_LBUTTONDOWN: {
             if (g_rename_edit) finish_inline_rename(true);
             POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            const WidgetHit wh = widget_hit(pt.x, pt.y);
+            if (wh != WH_NONE) {
+                const bool music_hit =
+                    wh == WH_MUSIC_BODY || wh == WH_MUSIC_TITLE || wh == WH_MUSIC_MENU ||
+                    wh == WH_MUSIC_PLAY || wh == WH_MUSIC_NEXT || wh == WH_MUSIC_LOOP ||
+                    wh == WH_MUSIC_RESIZE;
+                if (music_hit && g_music.slide > 0.05) {
+                    /* Clicking a docked/hidden widget expands it first. */
+                    g_music.slide = 0.0;
+                    g_music.slide_target = 0.0;
+                    g_music.leave_tick = 0;
+                    ensure_dock_timer();
+                    render();
+                    return 0;
+                }
+                const bool hw_hit = wh == WH_HW_BODY || wh == WH_HW_TITLE || wh == WH_HW_CLOSE ||
+                                    wh == WH_HW_RESIZE;
+                if (hw_hit && g_hw.slide > 0.05) {
+                    g_hw.slide = 0.0;
+                    g_hw.slide_target = 0.0;
+                    g_hw.leave_tick = 0;
+                    ensure_dock_timer();
+                    render();
+                    return 0;
+                }
+                switch (wh) {
+                    case WH_MUSIC_MENU:
+                        show_music_menu();
+                        break;
+                    case WH_MUSIC_PLAY:
+                        music_play_pause();
+                        render();
+                        break;
+                    case WH_MUSIC_NEXT:
+                        music_next();
+                        render();
+                        break;
+                    case WH_MUSIC_LOOP:
+                        g_music.loop_one = !g_music.loop_one;
+                        render();
+                        break;
+                    case WH_MUSIC_RESIZE:
+                    case WH_HW_RESIZE: {
+                        const bool is_music = (wh == WH_MUSIC_RESIZE);
+                        g_widget_resize = is_music ? 1 : 2;
+                        g_widget_resize_flags = g_widget_hit_flags;
+                        g_widget_resize_start = pt;
+                        g_widget_resize_moved = false;
+                        if (is_music) {
+                            g_widget_start_l = g_music.left;
+                            g_widget_start_t = g_music.top;
+                            g_widget_start_r = g_music.right;
+                            g_widget_start_b = g_music.bottom;
+                        } else {
+                            g_widget_start_l = g_hw.left;
+                            g_widget_start_t = g_hw.top;
+                            g_widget_start_r = g_hw.right;
+                            g_widget_start_b = g_hw.bottom;
+                        }
+                        SetCapture(hwnd);
+                        break;
+                    }
+                    case WH_MUSIC_TITLE:
+                        g_widget_drag = 1;
+                        g_widget_drag_moved = false;
+                        g_widget_drag_start_l = g_music.left;
+                        g_widget_drag_start_t = g_music.top;
+                        g_widget_start_l = g_music.left;
+                        g_widget_start_t = g_music.top;
+                        g_widget_start_r = g_music.right;
+                        g_widget_start_b = g_music.bottom;
+                        g_widget_off.x = pt.x - g_music.left;
+                        g_widget_off.y = pt.y - g_music.top;
+                        SetCapture(hwnd);
+                        break;
+                    case WH_HW_CLOSE:
+                        close_hw_widget();
+                        break;
+                    case WH_HW_TITLE:
+                        g_widget_drag = 2;
+                        g_widget_drag_moved = false;
+                        g_widget_drag_start_l = g_hw.left;
+                        g_widget_drag_start_t = g_hw.top;
+                        g_widget_start_l = g_hw.left;
+                        g_widget_start_t = g_hw.top;
+                        g_widget_start_r = g_hw.right;
+                        g_widget_start_b = g_hw.bottom;
+                        g_widget_off.x = pt.x - g_hw.left;
+                        g_widget_off.y = pt.y - g_hw.top;
+                        SetCapture(hwnd);
+                        break;
+                    default:
+                        break;
+                }
+                return 0;
+            }
             int idx = -1, flags = 0;
             int zone = classify(pt.x, pt.y, &idx, &flags);
             if (zone == ZONE_COLLAPSE) {
@@ -1652,6 +2614,7 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         }
         case WM_LBUTTONDBLCLK: {
             POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            if (widget_hit(pt.x, pt.y) != WH_NONE) return 0;
             int idx = -1, flags = 0;
             int zone = classify(pt.x, pt.y, &idx, &flags);
             if (zone == ZONE_INTERIOR) {
@@ -1674,10 +2637,169 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             return 0;
         }
         case WM_MOUSEMOVE: {
+            if (g_widget_resize != 0) {
+                POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+                const int dx = static_cast<int>(pt.x - g_widget_resize_start.x);
+                const int dy = static_cast<int>(pt.y - g_widget_resize_start.y);
+                if (!g_widget_resize_moved) {
+                    if (std::abs(dx) < g_move_slop && std::abs(dy) < g_move_slop) return 0;
+                    g_widget_resize_moved = true;
+                }
+                const bool is_music = g_widget_resize == 1;
+                const int min_w = is_music ? wsc(230) : wsc(210);
+                const int min_h = is_music ? wsc(112) : wsc(190);
+                const int sl = g_widget_start_l;
+                const int st = g_widget_start_t;
+                const int sr = g_widget_start_r;
+                const int sb = g_widget_start_b;
+
+                std::vector<ydalign::Rect> targets;
+                collect_widget_align_targets(g_widget_resize, targets);
+                const MonRect mon = monitor_for_bounds(sl, st, sr, sb);
+                targets.push_back({mon.l, mon.t, mon.r, mon.b});
+                std::vector<int> xs, ys;
+                collect_align_lines(targets, xs, ys);
+
+                int guide_x = INT_MIN;
+                int guide_y = INT_MIN;
+                int nl = sl, nr = sr, nt = st, nb = sb;
+                if (g_widget_resize_flags & 1) {
+                    nl = snap_to_lines(sl + dx, xs, g_align_snap, &guide_x);
+                }
+                if (g_widget_resize_flags & 2) {
+                    nr = snap_to_lines(sr + dx, xs, g_align_snap, &guide_x);
+                }
+                if (g_widget_resize_flags & 4) {
+                    nt = snap_to_lines(st + dy, ys, g_align_snap, &guide_y);
+                }
+                if (g_widget_resize_flags & 8) {
+                    nb = snap_to_lines(sb + dy, ys, g_align_snap, &guide_y);
+                }
+
+                GridRect probe = {};
+                probe.left = std::min(nl, sr - min_w);
+                probe.right = std::max(probe.left + min_w, nr);
+                probe.top = std::min(nt, sb - min_h);
+                probe.bottom = std::max(probe.top + min_h, nb);
+                int max_w = g_width;
+                int max_h = g_height;
+                resize_limits(probe, &max_w, &max_h);
+                max_w = std::max(max_w, min_w);
+                max_h = std::max(max_h, min_h);
+
+                if (g_widget_resize_flags & 1) {
+                    int lo = std::max(0, nr - max_w);
+                    int hi = nr - min_w;
+                    if (hi < lo) hi = lo;
+                    const int v = std::clamp(nl, lo, hi);
+                    if (v != nl) guide_x = INT_MIN;
+                    nl = v;
+                }
+                if (g_widget_resize_flags & 2) {
+                    int lo = nl + min_w;
+                    int hi = std::min(g_width, nl + max_w);
+                    if (hi < lo) hi = lo;
+                    const int v = std::clamp(nr, lo, hi);
+                    if (v != nr) guide_x = INT_MIN;
+                    nr = v;
+                }
+                if (g_widget_resize_flags & 4) {
+                    int lo = std::max(0, nb - max_h);
+                    int hi = nb - min_h;
+                    if (hi < lo) hi = lo;
+                    const int v = std::clamp(nt, lo, hi);
+                    if (v != nt) guide_y = INT_MIN;
+                    nt = v;
+                }
+                if (g_widget_resize_flags & 8) {
+                    int lo = nt + min_h;
+                    int hi = std::min(g_height, nt + max_h);
+                    if (hi < lo) hi = lo;
+                    const int v = std::clamp(nb, lo, hi);
+                    if (v != nb) guide_y = INT_MIN;
+                    nb = v;
+                }
+                if (is_music) {
+                    g_music.left = nl;
+                    g_music.top = nt;
+                    g_music.right = nr;
+                    g_music.bottom = nb;
+                } else {
+                    g_hw.left = nl;
+                    g_hw.top = nt;
+                    g_hw.right = nr;
+                    g_hw.bottom = nb;
+                }
+                g_guide_v = guide_x;
+                g_guide_h = guide_y;
+                render();
+                return 0;
+            }
+            if (g_widget_drag != 0) {
+                POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+                const bool is_music = g_widget_drag == 1;
+                const int w = g_widget_start_r - g_widget_start_l;
+                const int h = g_widget_start_b - g_widget_start_t;
+                int nl = std::clamp(static_cast<int>(pt.x - g_widget_off.x), 0,
+                                    std::max(0, g_width - w));
+                int nt = std::clamp(static_cast<int>(pt.y - g_widget_off.y), 0,
+                                    std::max(0, g_height - h));
+
+                std::vector<ydalign::Rect> targets;
+                collect_widget_align_targets(g_widget_drag, targets);
+                const MonRect mon = monitor_for_bounds(g_widget_start_l, g_widget_start_t,
+                                                       g_widget_start_r, g_widget_start_b);
+                targets.push_back({mon.l, mon.t, mon.r, mon.b});
+                ydalign::Rect moving = {nl, nt, nl + w, nt + h};
+                ydalign::Result ar = ydalign::compute(
+                    moving, targets.data(), static_cast<int>(targets.size()), g_align_snap);
+                if (ar.dx != 0 || ar.dy != 0) {
+                    nl = std::clamp(nl + ar.dx, 0, std::max(0, g_width - w));
+                    nt = std::clamp(nt + ar.dy, 0, std::max(0, g_height - h));
+                }
+                g_guide_v = ar.guide_v;
+                g_guide_h = ar.guide_h;
+                if (is_music) {
+                    g_music.left = nl;
+                    g_music.top = nt;
+                    g_music.right = nl + w;
+                    g_music.bottom = nt + h;
+                    if (g_music.left != g_widget_drag_start_l ||
+                        g_music.top != g_widget_drag_start_t) {
+                        g_widget_drag_moved = true;
+                    }
+                } else {
+                    g_hw.left = nl;
+                    g_hw.top = nt;
+                    g_hw.right = nl + w;
+                    g_hw.bottom = nt + h;
+                    if (g_hw.left != g_widget_drag_start_l ||
+                        g_hw.top != g_widget_drag_start_t) {
+                        g_widget_drag_moved = true;
+                    }
+                }
+                render();
+                return 0;
+            }
             if (g_drag_idx < 0) {
                 POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-                int gi = grid_index_at(pt.x, pt.y);
-                int ii = item_at(gi, pt.x, pt.y);
+                const WidgetHit wh = widget_hit(pt.x, pt.y);
+                int hv = -1;
+                if (wh == WH_MUSIC_PLAY) {
+                    hv = 2;
+                } else if (wh == WH_MUSIC_NEXT) {
+                    hv = 3;
+                } else if (wh == WH_MUSIC_LOOP) {
+                    hv = 4;
+                } else if (wh == WH_MUSIC_MENU) {
+                    hv = 5;
+                }
+                if (hv != g_music.hover) {
+                    g_music.hover = hv;
+                    render();
+                }
+                int gi = wh != WH_NONE ? -1 : grid_index_at(pt.x, pt.y);
+                int ii = wh != WH_NONE ? -1 : item_at(gi, pt.x, pt.y);
                 if (gi != g_hover_grid || ii != g_hover_item) {
                     g_hover_grid = gi;
                     g_hover_item = ii;
@@ -1826,14 +2948,76 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             return 0;
         }
         case WM_MOUSELEAVE: {
+            bool changed = false;
             if (g_hover_grid != -1 || g_hover_item != -1) {
                 g_hover_grid = -1;
                 g_hover_item = -1;
-                render();
+                changed = true;
             }
+            if (g_music.hover != -1) {
+                g_music.hover = -1;
+                changed = true;
+            }
+            if (changed) render();
             return 0;
         }
         case WM_LBUTTONUP: {
+            if (g_widget_resize != 0) {
+                const int which = g_widget_resize;
+                g_widget_resize = 0;
+                ReleaseCapture();
+                g_guide_v = INT_MIN;
+                g_guide_h = INT_MIN;
+                if (g_widget_resize_moved) {
+                    if (which == 1 && g_music.open) {
+                        const int dock = apply_edge_dock_snap(&g_music.left, &g_music.top,
+                                                              &g_music.right, &g_music.bottom);
+                        g_music.dock = dock;
+                        g_music.leave_tick = 0;
+                        g_music.slide = 0.0;
+                        g_music.slide_target = dock != 0 ? 1.0 : 0.0;
+                    } else if (which == 2 && g_hw.open) {
+                        const int dock = apply_edge_dock_snap(&g_hw.left, &g_hw.top, &g_hw.right,
+                                                              &g_hw.bottom);
+                        g_hw.dock = dock;
+                        g_hw.leave_tick = 0;
+                        g_hw.slide = 0.0;
+                        g_hw.slide_target = dock != 0 ? 1.0 : 0.0;
+                    }
+                    ensure_dock_timer();
+                }
+                g_widget_resize_moved = false;
+                render();
+                return 0;
+            }
+            if (g_widget_drag != 0) {
+                const int which = g_widget_drag;
+                g_widget_drag = 0;
+                ReleaseCapture();
+                g_guide_v = INT_MIN;
+                g_guide_h = INT_MIN;
+                if (g_widget_drag_moved) {
+                    if (which == 1 && g_music.open) {
+                        const int dock = apply_edge_dock_snap(&g_music.left, &g_music.top,
+                                                              &g_music.right, &g_music.bottom);
+                        g_music.dock = dock;
+                        g_music.leave_tick = 0;
+                        g_music.slide = 0.0;
+                        g_music.slide_target = dock != 0 ? 1.0 : 0.0;
+                    } else if (which == 2 && g_hw.open) {
+                        const int dock = apply_edge_dock_snap(&g_hw.left, &g_hw.top, &g_hw.right,
+                                                              &g_hw.bottom);
+                        g_hw.dock = dock;
+                        g_hw.leave_tick = 0;
+                        g_hw.slide = 0.0;
+                        g_hw.slide_target = dock != 0 ? 1.0 : 0.0;
+                    }
+                    ensure_dock_timer();
+                }
+                g_widget_drag_moved = false;
+                render();
+                return 0;
+            }
             if (g_drag_idx < 0) break;
             ReleaseCapture();
             g_guide_v = INT_MIN;
@@ -1871,6 +3055,7 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         case WM_RBUTTONUP: {
             if (g_rename_edit) finish_inline_rename(true);
             POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            if (widget_hit(pt.x, pt.y) != WH_NONE) return 0;
             int idx = -1, flags = 0;
             int zone = classify(pt.x, pt.y, &idx, &flags);
             if (zone != ZONE_NONE && idx >= 0) {
@@ -1885,6 +3070,10 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             HDROP drop = reinterpret_cast<HDROP>(wparam);
             POINT pt = {0, 0};
             DragQueryPoint(drop, &pt);
+            if (widget_hit(pt.x, pt.y) != WH_NONE) {
+                DragFinish(drop);
+                return 0;
+            }
             int idx = grid_index_at(pt.x, pt.y);
             if (idx >= 0 && idx < static_cast<int>(g_grids.size()) &&
                 g_grids[static_cast<size_t>(idx)].slide <= 0.05 &&
@@ -1905,6 +3094,8 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         case WM_DESTROY:
             KillTimer(hwnd, YD_TIMER_DOCK);
             KillTimer(hwnd, YD_TIMER_STATUS);
+            KillTimer(hwnd, YD_TIMER_MUSIC);
+            if (g_music.mci_open) music_close_track();
             if (g_grid_hwnd == hwnd) g_grid_hwnd = nullptr;
             return 0;
         default:
@@ -2003,8 +3194,11 @@ int yd_grid_window_create(void) {
         g_label_h = sc(17);
         g_corner_pad = sc(6);
         g_title_btn_w = sc(26);
-        g_mini_w = sc(220);
-        g_mini_body_h = sc(164);
+        g_collapsed_w = sc(128);
+        g_music_w = sc(300);
+        g_music_h = sc(118);
+        g_hw_w = sc(272);
+        g_hw_h = sc(196);
         g_stat_font_h = -sc(22);
         g_stat_text_h = sc(26);
         g_mini_line_h = sc(17);
@@ -2103,6 +3297,10 @@ void yd_grid_window_destroy(void) {
     g_bits = nullptr;
     g_icons.clear();
     g_grids.clear();
+    if (g_music.mci_open) music_close_track();
+    g_music.open = false;
+    g_hw.open = false;
+    g_widget_drag = 0;
 }
 
 int yd_grid_window_set_rects(const YD_GRID_RECT* rects, int count) {
@@ -2204,10 +3402,21 @@ int yd_grid_window_set_visible(int visible) {
         render();
         ensure_dock_timer();
         ensure_status_timer();
+        ensure_music_timer();
     } else {
         KillTimer(g_grid_hwnd, YD_TIMER_DOCK);
         KillTimer(g_grid_hwnd, YD_TIMER_STATUS);
+        KillTimer(g_grid_hwnd, YD_TIMER_MUSIC);
     }
+    return 1;
+}
+
+int yd_grid_window_set_music_dir(const char* path) {
+    if (g_music.mci_open) music_close_track();
+    g_music.dir = path ? path : "";
+    g_music.index = -1;
+    music_scan();
+    if (g_grid_hwnd) render();
     return 1;
 }
 
@@ -2232,6 +3441,11 @@ int yd_grid_window_set_drop_callback(YD_GRID_DROP_CALLBACK callback) {
 
 int yd_grid_window_set_rename_callback(YD_GRID_RENAME_CALLBACK callback) {
     g_rename_cb = callback;
+    return 1;
+}
+
+int yd_grid_window_set_music_dir_callback(YD_GRID_MUSIC_DIR_CALLBACK callback) {
+    g_music_dir_cb = callback;
     return 1;
 }
 

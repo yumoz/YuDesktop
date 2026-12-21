@@ -4,11 +4,11 @@
  *
  * Colorful left/right layout:
  *   left  : gradient sidebar with app icon, title + version, owner-drawn
- *           colored navigation (Grid settings / Language / Startup / Version info)
- *   right : the selected section's controls
+ *           colored navigation (Settings / Language / Version info)
+ *   right : colorful gradient canvas with a rounded card holding the
+ *           selected section's controls (theme, custom opacity slider,
+ *           autostart, music folder, language, version & build info)
  *
- * The window only contains language, theme, grid opacity, autostart and the
- * version/changelog panel. Grid management lives in the desktop grid menu.
  * Minimizing or closing the window hides it to the notification area.
  */
 
@@ -18,14 +18,19 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <windowsx.h>
 #include <commctrl.h>
 #include <shellapi.h>
+#include <shlobj.h>
 
+#include <algorithm>
+#include <cmath>
 #include <string>
 
 namespace {
 
 const wchar_t kClassName[] = L"YuDesktopSettings";
+const wchar_t kSliderClass[] = L"YuDesktopSlider";
 const UINT kTrayMsg = WM_APP + 21;
 const UINT kTrayId = 1;
 
@@ -39,34 +44,42 @@ enum ControlId {
     IDC_COMBO_LANG = 103,
     IDC_SLIDER_OPACITY = 104,
     IDC_CHK_AUTOSTART = 105,
-    IDC_CHANGELOG = 106,
+    IDC_BTN_BROWSE = 106,
+    IDC_MUSIC_PATH = 107,
     IDC_BTN_HIDE = 201,
     IDC_BTN_QUIT = 202,
     IDC_STATUS = 301,
-    IDC_LBL_SEC_GRID = 401,
+    IDC_LBL_SEC_SETTINGS = 401,
     IDC_LBL_THEME = 402,
     IDC_LBL_OPACITY = 403,
     IDC_LBL_SEC_LANG = 404,
     IDC_LBL_LANG = 405,
-    IDC_LBL_SEC_START = 406,
-    IDC_LBL_SEC_VERSION = 407,
+    IDC_LBL_SEC_VERSION = 406,
+    IDC_LBL_MUSIC = 408,
+    IDC_LBL_VER_CAP = 409,
+    IDC_LBL_VERSION = 410,
+    IDC_LBL_BUILD_CAP = 411,
+    IDC_LBL_BUILD_INFO = 412,
 };
 
 /* Language index 0 = Simplified Chinese, 1 = English. */
 struct UiStrings {
     const wchar_t* title;
-    const wchar_t* nav_grid;
+    const wchar_t* nav_settings;
     const wchar_t* nav_lang;
-    const wchar_t* nav_start;
     const wchar_t* nav_version;
-    const wchar_t* sec_grid;
+    const wchar_t* sec_settings;
     const wchar_t* sec_lang;
-    const wchar_t* sec_start;
     const wchar_t* sec_version;
     const wchar_t* lbl_theme;
     const wchar_t* lbl_opacity;
     const wchar_t* lbl_lang;
     const wchar_t* chk_autostart;
+    const wchar_t* lbl_music;
+    const wchar_t* music_none;
+    const wchar_t* btn_browse;
+    const wchar_t* lbl_version_cap;
+    const wchar_t* lbl_build_cap;
     const wchar_t* btn_hide;
     const wchar_t* btn_quit;
     const wchar_t* tray_tip;
@@ -78,18 +91,21 @@ struct UiStrings {
 const UiStrings kUi[2] = {
     {
         L"YuDesktop 设置",
-        L"格子设置",
+        L"设置",
         L"语言",
-        L"启动",
         L"版本信息",
-        L"格子设置",
+        L"设置",
         L"语言",
-        L"启动",
         L"版本信息",
         L"主题",
         L"格子透明度",
         L"界面语言",
         L"开机自启动（登录 Windows 后自动运行）",
+        L"音乐目录",
+        L"未设置（点击右侧选择目录）",
+        L"选择目录",
+        L"版本号",
+        L"编译信息",
         L"隐藏到托盘",
         L"退出程序",
         L"YuDesktop 桌面格子",
@@ -99,18 +115,21 @@ const UiStrings kUi[2] = {
     },
     {
         L"YuDesktop Settings",
-        L"Grid settings",
+        L"Settings",
         L"Language",
-        L"Startup",
         L"Version info",
-        L"Grid settings",
+        L"Settings",
         L"Language",
-        L"Startup",
         L"Version info",
         L"Theme",
         L"Grid opacity",
         L"UI language",
         L"Run at Windows startup",
+        L"Music folder",
+        L"Not set (choose a folder on the right)",
+        L"Browse",
+        L"Version",
+        L"Build info",
         L"Hide to tray",
         L"Quit",
         L"YuDesktop Grids",
@@ -120,11 +139,12 @@ const UiStrings kUi[2] = {
     },
 };
 
-/* Color palette for the personalized sidebar / section accents. */
+/* Color palette for the personalized sidebar / right canvas. */
 const COLORREF kSidebarTop = RGB(20, 40, 78);
 const COLORREF kSidebarBottom = RGB(28, 86, 112);
-const COLORREF kRightBg = RGB(246, 248, 252);
-const COLORREF kChatBg = RGB(250, 251, 255);
+const COLORREF kRightLeft = RGB(221, 237, 255);
+const COLORREF kRightRight = RGB(243, 226, 255);
+const COLORREF kCardBg = RGB(251, 252, 255);
 const COLORREF kAccentColor[4] = {
     RGB(96, 165, 250), RGB(74, 222, 128), RGB(251, 191, 36), RGB(192, 132, 252)};
 const COLORREF kTitleColor[4] = {
@@ -132,38 +152,46 @@ const COLORREF kTitleColor[4] = {
 
 HWND g_hwnd = nullptr;
 HWND g_nav = nullptr;
-HWND g_lbl_sec_grid = nullptr;
+HWND g_lbl_sec_settings = nullptr;
 HWND g_lbl_theme = nullptr;
 HWND g_combo_theme = nullptr;
 HWND g_lbl_opacity = nullptr;
 HWND g_slider_opacity = nullptr;
 HWND g_opacity_val = nullptr;
+HWND g_chk_autostart = nullptr;
+HWND g_lbl_music = nullptr;
+HWND g_music_path = nullptr;
+HWND g_btn_browse = nullptr;
 HWND g_lbl_sec_lang = nullptr;
 HWND g_lbl_lang = nullptr;
 HWND g_combo_lang = nullptr;
-HWND g_lbl_sec_start = nullptr;
-HWND g_chk_autostart = nullptr;
 HWND g_lbl_sec_version = nullptr;
-HWND g_changelog = nullptr;
+HWND g_lbl_ver_cap = nullptr;
+HWND g_lbl_version = nullptr;
+HWND g_lbl_build_cap = nullptr;
+HWND g_lbl_build_info = nullptr;
 HWND g_status = nullptr;
 HWND g_btn_hide = nullptr;
 HWND g_btn_quit = nullptr;
 HFONT g_font = nullptr;
 HFONT g_bold_font = nullptr;
 HFONT g_title_font = nullptr;
+HFONT g_big_font = nullptr;
 HFONT g_small_font = nullptr;
-HBRUSH g_right_brush = nullptr;
-HBRUSH g_chat_brush = nullptr;
-HBRUSH g_sidebar_mid_brush = nullptr;
+HBRUSH g_card_brush = nullptr;
 HINSTANCE g_inst = nullptr;
 YD_SETTINGS_CALLBACK g_cb = nullptr;
 bool g_updating = false;
 bool g_tray_added = false;
+bool g_slider_drag = false;
 int g_lang = 0;
 int g_section = 0;
+int g_slider_value = 100;
 float g_scale = 1.0f;
 std::wstring g_version;
+std::wstring g_build_info;
 std::wstring g_changelog_text;
+std::wstring g_music_dir;
 
 const UiStrings& ui() {
     return kUi[g_lang == 1 ? 1 : 0];
@@ -188,6 +216,13 @@ COLORREF sidebar_bg_at(int y) {
     const int h = S(kClientH);
     const double t = h > 0 ? static_cast<double>(y) / h : 0.0;
     return mix_color(kSidebarTop, kSidebarBottom, t);
+}
+
+COLORREF right_bg_at(int x) {
+    const int l = S(kSidebarW);
+    const int r = S(kClientW);
+    const double t = r > l ? static_cast<double>(x - l) / (r - l) : 0.0;
+    return mix_color(kRightLeft, kRightRight, t);
 }
 
 std::wstring to_wide(const char* utf8) {
@@ -240,26 +275,6 @@ void show_if(HWND h, bool show) {
     if (h) ShowWindow(h, show ? SW_SHOW : SW_HIDE);
 }
 
-void show_section() {
-    const bool grid = g_section == 0;
-    const bool lang = g_section == 1;
-    const bool startup = g_section == 2;
-    const bool version = g_section == 3;
-    show_if(g_lbl_sec_grid, grid);
-    show_if(g_lbl_theme, grid);
-    show_if(g_combo_theme, grid);
-    show_if(g_lbl_opacity, grid);
-    show_if(g_slider_opacity, grid);
-    show_if(g_opacity_val, grid);
-    show_if(g_lbl_sec_lang, lang);
-    show_if(g_lbl_lang, lang);
-    show_if(g_combo_lang, lang);
-    show_if(g_lbl_sec_start, startup);
-    show_if(g_chk_autostart, startup);
-    show_if(g_lbl_sec_version, version);
-    show_if(g_changelog, version);
-}
-
 void update_opacity_label(int percent) {
     if (!g_opacity_val) return;
     wchar_t buf[32] = {0};
@@ -267,13 +282,168 @@ void update_opacity_label(int percent) {
     SetWindowTextW(g_opacity_val, buf);
 }
 
+void update_music_path_text() {
+    if (!g_music_path) return;
+    const std::wstring text = g_music_dir.empty() ? ui().music_none : g_music_dir;
+    SetWindowTextW(g_music_path, text.c_str());
+}
+
+/* ---- custom colorful opacity slider ---- */
+
+void draw_slider(HDC dc, const RECT& rc, int pos) {
+    RECT bg = rc;
+    FillRect(dc, &bg, g_card_brush);
+
+    const int radius = S(8);
+    const int cy = (rc.top + rc.bottom) / 2;
+    const int track_h = S(8);
+    const int left = rc.left + radius;
+    const int right = rc.right - radius;
+    if (right - left < 8) return;
+    const int top = cy - track_h / 2;
+    const int bottom = top + track_h;
+
+    /* Track */
+    HBRUSH track_br = CreateSolidBrush(RGB(224, 232, 244));
+    HPEN null_pen = static_cast<HPEN>(GetStockObject(NULL_PEN));
+    HBRUSH old_b = static_cast<HBRUSH>(SelectObject(dc, track_br));
+    HPEN old_p = static_cast<HPEN>(SelectObject(dc, null_pen));
+    RoundRect(dc, left, top, right + 1, bottom + 1, track_h, track_h);
+    SelectObject(dc, old_p);
+    SelectObject(dc, old_b);
+    DeleteObject(track_br);
+
+    /* Colored gradient fill clipped to a rounded region */
+    const int usable = right - left;
+    const int fill_w = usable * std::clamp(pos, 0, 100) / 100;
+    if (fill_w > 1) {
+        HRGN rgn = CreateRoundRectRgn(left, top, left + fill_w + 1, bottom + 1, track_h, track_h);
+        if (rgn) {
+            SelectClipRgn(dc, rgn);
+            const int step = std::max(2, S(4));
+            for (int x = left; x < left + fill_w; x += step) {
+                const double t = usable > 0 ? static_cast<double>(x - left) / usable : 0.0;
+                COLORREF c = mix_color(RGB(96, 165, 250), RGB(192, 132, 252),
+                                       std::min(1.0, t / 0.65));
+                if (t > 0.65) {
+                    c = mix_color(RGB(192, 132, 252), RGB(244, 114, 182), (t - 0.65) / 0.35);
+                }
+                RECT band = {x, top, std::min(x + step, left + fill_w), bottom};
+                HBRUSH b = CreateSolidBrush(c);
+                FillRect(dc, &band, b);
+                DeleteObject(b);
+            }
+            SelectClipRgn(dc, nullptr);
+            DeleteObject(rgn);
+        }
+    }
+
+    /* Thumb */
+    const int cx = left + usable * std::clamp(pos, 0, 100) / 100;
+    const int r = S(8);
+    HBRUSH old_tb = static_cast<HBRUSH>(SelectObject(dc, GetStockObject(NULL_BRUSH)));
+    HPEN old_tp = static_cast<HPEN>(SelectObject(dc, GetStockObject(NULL_PEN)));
+    HBRUSH shadow = CreateSolidBrush(RGB(203, 213, 225));
+    SelectObject(dc, shadow);
+    Ellipse(dc, cx - r + 1, cy - r + 2, cx + r + 1, cy + r + 2);
+    HPEN pen = CreatePen(PS_SOLID, std::max(1, S(2)), RGB(124, 92, 246));
+    SelectObject(dc, pen);
+    HBRUSH white = CreateSolidBrush(RGB(255, 255, 255));
+    SelectObject(dc, white);
+    Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
+    HBRUSH dot = CreateSolidBrush(RGB(139, 92, 246));
+    SelectObject(dc, dot);
+    SelectObject(dc, GetStockObject(NULL_PEN));
+    const int ir = S(3);
+    Ellipse(dc, cx - ir, cy - ir, cx + ir, cy + ir);
+    SelectObject(dc, old_tp);
+    SelectObject(dc, old_tb);
+    DeleteObject(dot);
+    DeleteObject(white);
+    DeleteObject(pen);
+    DeleteObject(shadow);
+}
+
+void slider_set_from_x(HWND hwnd, int x) {
+    RECT rc = {};
+    GetClientRect(hwnd, &rc);
+    const int r = S(8);
+    const int usable = std::max(1, static_cast<int>(rc.right - rc.left) - 2 * r);
+    int pos = static_cast<int>(std::lround((x - r) * 100.0 / usable));
+    pos = std::clamp(pos, 0, 100);
+    if (pos == g_slider_value) return;
+    g_slider_value = pos;
+    InvalidateRect(hwnd, nullptr, FALSE);
+    update_opacity_label(pos);
+    if (!g_updating) fire_callback(12, pos, "");
+}
+
+LRESULT CALLBACK opacity_slider_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps = {};
+            HDC dc = BeginPaint(hwnd, &ps);
+            RECT rc = {};
+            GetClientRect(hwnd, &rc);
+            draw_slider(dc, rc, g_slider_value);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_LBUTTONDOWN:
+            SetCapture(hwnd);
+            g_slider_drag = true;
+            slider_set_from_x(hwnd, GET_X_LPARAM(lparam));
+            return 0;
+        case WM_MOUSEMOVE:
+            if (g_slider_drag) slider_set_from_x(hwnd, GET_X_LPARAM(lparam));
+            return 0;
+        case WM_LBUTTONUP:
+            if (g_slider_drag) {
+                slider_set_from_x(hwnd, GET_X_LPARAM(lparam));
+                g_slider_drag = false;
+                ReleaseCapture();
+            }
+            return 0;
+        case WM_CAPTURECHANGED:
+            g_slider_drag = false;
+            return 0;
+        default:
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+}
+
+void show_section() {
+    const bool settings = g_section == 0;
+    const bool lang = g_section == 1;
+    const bool version = g_section == 2;
+    show_if(g_lbl_sec_settings, settings);
+    show_if(g_lbl_theme, settings);
+    show_if(g_combo_theme, settings);
+    show_if(g_lbl_opacity, settings);
+    show_if(g_slider_opacity, settings);
+    show_if(g_opacity_val, settings);
+    show_if(g_chk_autostart, settings);
+    show_if(g_lbl_music, settings);
+    show_if(g_music_path, settings);
+    show_if(g_btn_browse, settings);
+    show_if(g_lbl_sec_lang, lang);
+    show_if(g_lbl_lang, lang);
+    show_if(g_combo_lang, lang);
+    show_if(g_lbl_sec_version, version);
+    show_if(g_lbl_ver_cap, version);
+    show_if(g_lbl_version, version);
+    show_if(g_lbl_build_cap, version);
+    show_if(g_lbl_build_info, version);
+}
+
 void refresh_nav_items() {
     if (!g_nav) return;
     const UiStrings& u = ui();
     SendMessageW(g_nav, LB_RESETCONTENT, 0, 0);
-    SendMessageW(g_nav, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(u.nav_grid));
+    SendMessageW(g_nav, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(u.nav_settings));
     SendMessageW(g_nav, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(u.nav_lang));
-    SendMessageW(g_nav, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(u.nav_start));
     SendMessageW(g_nav, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(u.nav_version));
     SendMessageW(g_nav, LB_SETITEMHEIGHT, 0, static_cast<LPARAM>(S(48)));
     SendMessageW(g_nav, LB_SETCURSEL, static_cast<WPARAM>(g_section), 0);
@@ -282,19 +452,23 @@ void refresh_nav_items() {
 void apply_ui_language() {
     const UiStrings& u = ui();
     if (g_hwnd) SetWindowTextW(g_hwnd, u.title);
-    if (g_lbl_sec_grid) SetWindowTextW(g_lbl_sec_grid, u.sec_grid);
+    if (g_lbl_sec_settings) SetWindowTextW(g_lbl_sec_settings, u.sec_settings);
     if (g_lbl_theme) SetWindowTextW(g_lbl_theme, u.lbl_theme);
     if (g_lbl_opacity) SetWindowTextW(g_lbl_opacity, u.lbl_opacity);
+    if (g_chk_autostart) SetWindowTextW(g_chk_autostart, u.chk_autostart);
+    if (g_lbl_music) SetWindowTextW(g_lbl_music, u.lbl_music);
+    if (g_btn_browse) SetWindowTextW(g_btn_browse, u.btn_browse);
     if (g_lbl_sec_lang) SetWindowTextW(g_lbl_sec_lang, u.sec_lang);
     if (g_lbl_lang) SetWindowTextW(g_lbl_lang, u.lbl_lang);
-    if (g_lbl_sec_start) SetWindowTextW(g_lbl_sec_start, u.sec_start);
-    if (g_chk_autostart) SetWindowTextW(g_chk_autostart, u.chk_autostart);
     if (g_lbl_sec_version) SetWindowTextW(g_lbl_sec_version, u.sec_version);
+    if (g_lbl_ver_cap) SetWindowTextW(g_lbl_ver_cap, u.lbl_version_cap);
+    if (g_lbl_build_cap) SetWindowTextW(g_lbl_build_cap, u.lbl_build_cap);
     if (g_btn_hide) SetWindowTextW(g_btn_hide, u.btn_hide);
     if (g_btn_quit) SetWindowTextW(g_btn_quit, u.btn_quit);
     if (g_combo_lang) {
         SendMessageW(g_combo_lang, CB_SETCURSEL, static_cast<WPARAM>(g_lang), 0);
     }
+    update_music_path_text();
     refresh_nav_items();
     if (g_tray_added && g_hwnd) {
         NOTIFYICONDATAW nid = {};
@@ -305,7 +479,7 @@ void apply_ui_language() {
         wcscpy_s(nid.szTip, u.tray_tip);
         Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
-    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, TRUE);
 }
 
 void show_tray_menu(HWND hwnd) {
@@ -419,11 +593,30 @@ void draw_nav_item(const DRAWITEMSTRUCT* dis) {
     SelectObject(dc, old_f);
 }
 
-void paint_sidebar(HWND hwnd) {
-    PAINTSTRUCT ps = {};
-    HDC dc = BeginPaint(hwnd, &ps);
-    RECT client = {};
-    GetClientRect(hwnd, &client);
+void fill_gradient(HDC dc, const RECT& rc, COLORREF c1, COLORREF c2, bool horizontal) {
+    TRIVERTEX v[2] = {
+        {rc.left, rc.top, static_cast<COLOR16>(GetRValue(c1) << 8),
+         static_cast<COLOR16>(GetGValue(c1) << 8), static_cast<COLOR16>(GetBValue(c1) << 8),
+         0xFF00},
+        {rc.right, rc.bottom, static_cast<COLOR16>(GetRValue(c2) << 8),
+         static_cast<COLOR16>(GetGValue(c2) << 8), static_cast<COLOR16>(GetBValue(c2) << 8),
+         0xFF00},
+    };
+    GRADIENT_RECT g = {0, 1};
+    GradientFill(dc, v, 2, &g, 1, horizontal ? GRADIENT_FILL_RECT_H : GRADIENT_FILL_RECT_V);
+}
+
+void fill_round(HDC dc, const RECT& rc, int radius, COLORREF color) {
+    HBRUSH br = CreateSolidBrush(color);
+    HBRUSH old_b = static_cast<HBRUSH>(SelectObject(dc, br));
+    HPEN old_p = static_cast<HPEN>(SelectObject(dc, GetStockObject(NULL_PEN)));
+    RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+    SelectObject(dc, old_p);
+    SelectObject(dc, old_b);
+    DeleteObject(br);
+}
+
+void paint_sidebar(HDC dc, const RECT& client) {
     const int sw = S(kSidebarW);
     const int sh = client.bottom;
 
@@ -453,87 +646,186 @@ void paint_sidebar(HWND hwnd) {
     SelectObject(dc, g_small_font);
     SetTextColor(dc, RGB(170, 205, 238));
     RECT vrc = {S(66), S(44), sw - S(6), S(66)};
-    const std::wstring vertxt = g_version.empty() ? L"" : g_version;
-    DrawTextW(dc, vertxt.c_str(), -1, &vrc,
+    DrawTextW(dc, g_version.c_str(), -1, &vrc,
               DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS);
     SetTextColor(dc, RGB(140, 170, 200));
-    RECT crc = {S(16), S(kClientH) - S(28), sw - S(8), S(kClientH) - S(8)};
+    RECT crc = {S(16), sh - S(28), sw - S(8), sh - S(8)};
     DrawTextW(dc, L"\x00A9 yumoz", -1, &crc,
               DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
     SelectObject(dc, old_f);
-    EndPaint(hwnd, &ps);
+}
+
+RECT card_rect(const RECT& client) {
+    RECT card = {S(kSidebarW) + S(14), S(12), client.right - S(14), S(392)};
+    return card;
+}
+
+void paint_right(HDC dc, const RECT& client) {
+    const int sw = S(kSidebarW);
+    RECT right = {sw, 0, client.right, client.bottom};
+    fill_gradient(dc, right, kRightLeft, kRightRight, true);
+
+    /* Soft decorative blobs in the lower right gradient area */
+    HBRUSH blob1 = CreateSolidBrush(RGB(185, 222, 255));
+    HPEN old_p = static_cast<HPEN>(SelectObject(dc, GetStockObject(NULL_PEN)));
+    HBRUSH old_b = static_cast<HBRUSH>(SelectObject(dc, blob1));
+    Ellipse(dc, client.right - S(104), S(398), client.right + S(16), S(512));
+    SelectObject(dc, old_b);
+    HBRUSH blob2 = CreateSolidBrush(RGB(232, 205, 255));
+    SelectObject(dc, blob2);
+    Ellipse(dc, sw + S(10), S(410), sw + S(150), S(530));
+    SelectObject(dc, old_p);
+    SelectObject(dc, old_b);
+    DeleteObject(blob1);
+    DeleteObject(blob2);
+
+    const RECT card = card_rect(client);
+    RECT shadow = {card.left + S(2), card.top + S(3), card.right + S(3), card.bottom + S(4)};
+    fill_round(dc, shadow, S(18), RGB(211, 221, 241));
+    fill_round(dc, card, S(18), kCardBg);
+
+    /* Colorful top accent strip on the card */
+    RECT strip = {card.left + S(24), card.top + S(12), card.right - S(24), card.top + S(16)};
+    fill_gradient(dc, strip, RGB(96, 165, 250), RGB(192, 132, 252), true);
+}
+
+void paint_background(HDC dc, const RECT& client) {
+    paint_right(dc, client);
+    paint_sidebar(dc, client);
+}
+
+void draw_button(const DRAWITEMSTRUCT* dis) {
+    if (!dis) return;
+    HDC dc = dis->hDC;
+    const RECT rc = dis->rcItem;
+    const int id = static_cast<int>(dis->CtlID);
+    const bool in_card = (id == IDC_BTN_BROWSE);
+    if (in_card) {
+        FillRect(dc, &rc, g_card_brush);
+    } else {
+        for (int x = rc.left; x < rc.right; x += S(4)) {
+            RECT s = {x, rc.top, std::min(x + S(4), static_cast<int>(rc.right)), rc.bottom};
+            HBRUSH b = CreateSolidBrush(right_bg_at(x));
+            FillRect(dc, &s, b);
+            DeleteObject(b);
+        }
+    }
+    const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+    COLORREF base = RGB(96, 165, 250);
+    if (id == IDC_BTN_QUIT) {
+        base = pressed ? RGB(220, 80, 80) : RGB(248, 113, 113);
+    } else if (id == IDC_BTN_BROWSE) {
+        base = pressed ? RGB(13, 148, 136) : RGB(45, 212, 191);
+    } else {
+        base = pressed ? RGB(59, 130, 246) : RGB(96, 165, 250);
+    }
+
+    RECT pill = {rc.left + S(1), rc.top + S(2), rc.right - S(1), rc.bottom - S(2)};
+    HBRUSH br = CreateSolidBrush(base);
+    HBRUSH old_b = static_cast<HBRUSH>(SelectObject(dc, br));
+    HPEN old_p = static_cast<HPEN>(SelectObject(dc, GetStockObject(NULL_PEN)));
+    RoundRect(dc, pill.left, pill.top, pill.right, pill.bottom, S(12), S(12));
+    SelectObject(dc, old_p);
+    SelectObject(dc, old_b);
+    DeleteObject(br);
+
+    wchar_t text[128] = {0};
+    GetWindowTextW(dis->hwndItem, text, 128);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(255, 255, 255));
+    HFONT old_f = static_cast<HFONT>(SelectObject(dc, g_bold_font));
+    RECT trc = rc;
+    DrawTextW(dc, text, -1, &trc,
+              DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SelectObject(dc, old_f);
 }
 
 void create_controls(HWND hwnd) {
     const UiStrings& u = ui();
-    const int x0 = 210;
-    const int right_w = 490;
+    const int x0 = 216;
+    const int right_w = 470;
 
-    // Left owner-drawn navigation list (4 items * 48px)
+    // Left owner-drawn navigation list (3 items * 48px)
     g_nav = make_control(IDC_NAV_LIST, L"LISTBOX", L"",
                          LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS |
                              LBS_NOINTEGRALHEIGHT | WS_TABSTOP,
-                         S(10), S(92), S(170), S(48 * 4), g_font);
+                         S(10), S(92), S(170), S(48 * 3), g_font);
 
-    // Right section 1: grid settings (theme + opacity)
-    g_lbl_sec_grid = make_control(IDC_LBL_SEC_GRID, L"STATIC", u.sec_grid, SS_LEFT, S(x0), S(20),
-                                  S(360), S(28), g_title_font);
-    g_lbl_theme = make_control(IDC_LBL_THEME, L"STATIC", u.lbl_theme, SS_LEFT, S(x0), S(78),
-                               S(100), S(20), g_font);
+    // Section 1: settings (theme + opacity slider + autostart + music folder)
+    g_lbl_sec_settings = make_control(IDC_LBL_SEC_SETTINGS, L"STATIC", u.sec_settings, SS_LEFT,
+                                      S(x0), S(26), S(360), S(32), g_title_font);
+    g_lbl_theme = make_control(IDC_LBL_THEME, L"STATIC", u.lbl_theme, SS_LEFT, S(x0), S(86),
+                               S(100), S(22), g_font);
     g_combo_theme = make_control(IDC_COMBO_THEME, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL,
-                                 S(x0 + 106), S(74), S(250), S(160), g_font);
+                                 S(x0 + 110), S(80), S(240), S(160), g_font);
     g_lbl_opacity = make_control(IDC_LBL_OPACITY, L"STATIC", u.lbl_opacity, SS_LEFT, S(x0),
-                                 S(128), S(100), S(20), g_font);
-    g_slider_opacity =
-        make_control(IDC_SLIDER_OPACITY, TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS,
-                     S(x0 + 106), S(120), S(260), S(32), g_font);
-    if (g_slider_opacity) {
-        SendMessageW(g_slider_opacity, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
-        SendMessageW(g_slider_opacity, TBM_SETTICFREQ, 10, 0);
-        SendMessageW(g_slider_opacity, TBM_SETPOS, TRUE, 100);
-    }
-    g_opacity_val = make_control(0, L"STATIC", L"100%", SS_RIGHT, S(x0 + 374), S(128), S(60),
-                                 S(20), g_bold_font);
+                                 S(134), S(100), S(22), g_font);
+    g_slider_opacity = CreateWindowExW(0, kSliderClass, L"", WS_CHILD | WS_VISIBLE, S(x0 + 110),
+                                       S(126), S(240), S(30), hwnd,
+                                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(
+                                           IDC_SLIDER_OPACITY)),
+                                       g_inst, nullptr);
+    g_opacity_val = make_control(0, L"STATIC", L"100%", SS_RIGHT, S(x0 + 364), S(132), S(70),
+                                 S(22), g_bold_font);
+    g_chk_autostart =
+        make_control(IDC_CHK_AUTOSTART, L"BUTTON", u.chk_autostart, BS_AUTOCHECKBOX | WS_TABSTOP,
+                     S(x0), S(176), S(430), S(24), g_font);
+    g_lbl_music = make_control(IDC_LBL_MUSIC, L"STATIC", u.lbl_music, SS_LEFT, S(x0), S(220),
+                               S(200), S(22), g_font);
+    g_music_path = make_control(IDC_MUSIC_PATH, L"STATIC", u.music_none,
+                                SS_LEFT | SS_PATHELLIPSIS | SS_NOPREFIX, S(x0), S(248),
+                                S(right_w - 106), S(24), g_small_font);
+    g_btn_browse = make_control(IDC_BTN_BROWSE, L"BUTTON", u.btn_browse, BS_OWNERDRAW,
+                                S(x0 + right_w - 96), S(240), S(96), S(32), g_font);
 
-    // Right section 2: language
-    g_lbl_sec_lang = make_control(IDC_LBL_SEC_LANG, L"STATIC", u.sec_lang, SS_LEFT, S(x0), S(20),
-                                  S(360), S(28), g_title_font);
-    g_lbl_lang = make_control(IDC_LBL_LANG, L"STATIC", u.lbl_lang, SS_LEFT, S(x0), S(78), S(100),
-                              S(20), g_font);
+    // Section 2: language
+    g_lbl_sec_lang = make_control(IDC_LBL_SEC_LANG, L"STATIC", u.sec_lang, SS_LEFT, S(x0), S(26),
+                                  S(360), S(32), g_title_font);
+    g_lbl_lang = make_control(IDC_LBL_LANG, L"STATIC", u.lbl_lang, SS_LEFT, S(x0), S(86), S(100),
+                              S(22), g_font);
     g_combo_lang = make_control(IDC_COMBO_LANG, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL,
-                                S(x0 + 106), S(74), S(250), S(140), g_font);
+                                S(x0 + 110), S(80), S(240), S(140), g_font);
     SendMessageW(g_combo_lang, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"简体中文"));
     SendMessageW(g_combo_lang, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"English"));
     SendMessageW(g_combo_lang, CB_SETCURSEL, 0, 0);
 
-    // Right section 3: startup
-    g_lbl_sec_start = make_control(IDC_LBL_SEC_START, L"STATIC", u.sec_start, SS_LEFT, S(x0),
-                                   S(20), S(360), S(28), g_title_font);
-    g_chk_autostart =
-        make_control(IDC_CHK_AUTOSTART, L"BUTTON", u.chk_autostart, BS_AUTOCHECKBOX | WS_TABSTOP,
-                     S(x0), S(76), S(420), S(24), g_font);
-
-    // Right section 4: version info + changelog
+    // Section 3: version + build info (plain labels, no scrolling text block)
     g_lbl_sec_version = make_control(IDC_LBL_SEC_VERSION, L"STATIC", u.sec_version, SS_LEFT,
-                                     S(x0), S(20), S(360), S(28), g_title_font);
-    g_changelog = make_control(IDC_CHANGELOG, L"EDIT", L"",
-                               ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL |
-                                   WS_BORDER | ES_NOHIDESEL,
-                               S(x0), S(62), S(right_w), S(304), g_font);
-    SendMessageW(g_changelog, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
-                 MAKELPARAM(S(8), S(8)));
+                                     S(x0), S(26), S(360), S(32), g_title_font);
+    g_lbl_ver_cap = make_control(IDC_LBL_VER_CAP, L"STATIC", u.lbl_version_cap, SS_LEFT, S(x0),
+                                 S(96), S(200), S(20), g_small_font);
+    g_lbl_version = make_control(IDC_LBL_VERSION, L"STATIC", L"", SS_LEFT, S(x0), S(118),
+                                 S(right_w), S(40), g_big_font);
+    g_lbl_build_cap = make_control(IDC_LBL_BUILD_CAP, L"STATIC", u.lbl_build_cap, SS_LEFT, S(x0),
+                                   S(180), S(200), S(20), g_small_font);
+    g_lbl_build_info = make_control(IDC_LBL_BUILD_INFO, L"STATIC", L"", SS_LEFT, S(x0), S(202),
+                                    S(right_w), S(64), g_font);
 
     // Status + bottom actions
-    g_status = make_control(IDC_STATUS, L"STATIC", L"", SS_LEFT, S(x0), S(378), S(right_w), S(42),
+    g_status = make_control(IDC_STATUS, L"STATIC", L"", SS_LEFT, S(x0), S(340), S(right_w), S(40),
                             g_font);
-    g_btn_hide = make_control(IDC_BTN_HIDE, L"BUTTON", u.btn_hide, BS_PUSHBUTTON, S(476), S(432),
-                              S(112), S(32), g_font);
-    g_btn_quit = make_control(IDC_BTN_QUIT, L"BUTTON", u.btn_quit, BS_PUSHBUTTON, S(598), S(432),
-                              S(112), S(32), g_font);
+    g_btn_hide = make_control(IDC_BTN_HIDE, L"BUTTON", u.btn_hide, BS_OWNERDRAW, S(456), S(428),
+                              S(116), S(34), g_font);
+    g_btn_quit = make_control(IDC_BTN_QUIT, L"BUTTON", u.btn_quit, BS_OWNERDRAW, S(586), S(428),
+                              S(116), S(34), g_font);
     (void)hwnd;
     show_section();
     apply_ui_language();
-    update_opacity_label(100);
+    update_opacity_label(g_slider_value);
+}
+
+void browse_music_folder() {
+    BROWSEINFOW bi = {};
+    bi.hwndOwner = g_hwnd;
+    bi.lpszTitle = L"YuDesktop";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return;
+    wchar_t path[MAX_PATH] = {0};
+    if (SHGetPathFromIDListW(pidl, path) && path[0]) {
+        fire_callback(14, 0, to_utf8(path));
+    }
+    ILFree(pidl);
 }
 
 LRESULT CALLBACK settings_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -543,21 +835,31 @@ LRESULT CALLBACK settings_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             create_controls(hwnd);
             tray_add(hwnd);
             return 0;
-        case WM_PAINT:
-            paint_sidebar(hwnd);
+        case WM_PAINT: {
+            PAINTSTRUCT ps = {};
+            HDC dc = BeginPaint(hwnd, &ps);
+            RECT client = {};
+            GetClientRect(hwnd, &client);
+            paint_background(dc, client);
+            EndPaint(hwnd, &ps);
             return 0;
+        }
         case WM_ERASEBKGND: {
             HDC dc = reinterpret_cast<HDC>(wparam);
-            RECT rc = {};
-            GetClientRect(hwnd, &rc);
-            RECT right = {S(kSidebarW), 0, rc.right, rc.bottom};
-            FillRect(dc, &right, g_right_brush);
+            RECT client = {};
+            GetClientRect(hwnd, &client);
+            paint_background(dc, client);
             return 1;
         }
         case WM_DRAWITEM: {
             const DRAWITEMSTRUCT* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
             if (dis && dis->CtlID == IDC_NAV_LIST) {
                 draw_nav_item(dis);
+                return TRUE;
+            }
+            if (dis && (dis->CtlID == IDC_BTN_HIDE || dis->CtlID == IDC_BTN_QUIT ||
+                        dis->CtlID == IDC_BTN_BROWSE)) {
+                draw_button(dis);
                 return TRUE;
             }
             break;
@@ -581,6 +883,7 @@ LRESULT CALLBACK settings_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                         if (sel >= 0 && sel != g_section) {
                             g_section = sel;
                             show_section();
+                            InvalidateRect(hwnd, nullptr, TRUE);
                         }
                     }
                     break;
@@ -605,6 +908,9 @@ LRESULT CALLBACK settings_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                         fire_callback(13, checked, "");
                     }
                     break;
+                case IDC_BTN_BROWSE:
+                    if (code == BN_CLICKED && !g_updating) browse_music_folder();
+                    break;
                 case IDC_BTN_HIDE:
                     ShowWindow(hwnd, SW_HIDE);
                     break;
@@ -613,16 +919,6 @@ LRESULT CALLBACK settings_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                     break;
                 default:
                     break;
-            }
-            return 0;
-        }
-        case WM_HSCROLL: {
-            if (reinterpret_cast<HWND>(lparam) == g_slider_opacity) {
-                int pos = static_cast<int>(SendMessageW(g_slider_opacity, TBM_GETPOS, 0, 0));
-                if (pos < 0) pos = 0;
-                if (pos > 100) pos = 100;
-                update_opacity_label(pos);
-                if (!g_updating) fire_callback(12, pos, "");
             }
             return 0;
         }
@@ -639,36 +935,52 @@ LRESULT CALLBACK settings_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             HWND ctrl = reinterpret_cast<HWND>(lparam);
             const int id = ctrl ? GetDlgCtrlID(ctrl) : 0;
             SetBkMode(dc, TRANSPARENT);
-            if (id == IDC_CHANGELOG) {
-                SetTextColor(dc, RGB(45, 55, 72));
-                SetBkColor(dc, kChatBg);
-                return reinterpret_cast<LRESULT>(g_chat_brush);
-            }
             COLORREF col = RGB(55, 65, 81);
             switch (id) {
-                case IDC_LBL_SEC_GRID:
+                case IDC_LBL_SEC_SETTINGS:
                     col = kTitleColor[0];
                     break;
                 case IDC_LBL_SEC_LANG:
                     col = kTitleColor[1];
                     break;
-                case IDC_LBL_SEC_START:
-                    col = kTitleColor[2];
-                    break;
                 case IDC_LBL_SEC_VERSION:
                     col = kTitleColor[3];
+                    break;
+                case IDC_LBL_VER_CAP:
+                    col = RGB(124, 58, 237);
+                    break;
+                case IDC_LBL_VERSION:
+                    col = kTitleColor[3];
+                    break;
+                case IDC_LBL_BUILD_CAP:
+                    col = RGB(8, 145, 178);
+                    break;
+                case IDC_LBL_BUILD_INFO:
+                    col = RGB(51, 65, 85);
+                    break;
+                case IDC_STATUS:
+                    col = RGB(71, 97, 138);
+                    break;
+                case IDC_MUSIC_PATH:
+                    col = g_music_dir.empty() ? RGB(148, 163, 184) : RGB(37, 99, 235);
                     break;
                 default:
                     break;
             }
             SetTextColor(dc, col);
-            SetBkColor(dc, kRightBg);
-            return reinterpret_cast<LRESULT>(g_right_brush);
+            SetBkColor(dc, kCardBg);
+            return reinterpret_cast<LRESULT>(g_card_brush);
+        }
+        case WM_CTLCOLORBTN: {
+            HDC dc = reinterpret_cast<HDC>(wparam);
+            SetBkColor(dc, kCardBg);
+            return reinterpret_cast<LRESULT>(g_card_brush);
         }
         case WM_CTLCOLORLISTBOX: {
             HDC dc = reinterpret_cast<HDC>(wparam);
-            SetBkColor(dc, sidebar_bg_at(S(92) + S(48) * 2));
-            return reinterpret_cast<LRESULT>(g_sidebar_mid_brush);
+            SetBkColor(dc, kCardBg);
+            SetTextColor(dc, RGB(30, 41, 59));
+            return reinterpret_cast<LRESULT>(g_card_brush);
         }
         case WM_SYSCOMMAND:
             if ((wparam & 0xFFF0) == SC_MINIMIZE) {
@@ -684,13 +996,17 @@ LRESULT CALLBACK settings_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             tray_remove(hwnd);
             g_hwnd = nullptr;
             g_nav = nullptr;
-            g_lbl_sec_grid = g_lbl_theme = g_combo_theme = nullptr;
+            g_lbl_sec_settings = g_lbl_theme = g_combo_theme = nullptr;
             g_lbl_opacity = g_slider_opacity = g_opacity_val = nullptr;
+            g_chk_autostart = nullptr;
+            g_lbl_music = g_music_path = g_btn_browse = nullptr;
             g_lbl_sec_lang = g_lbl_lang = g_combo_lang = nullptr;
-            g_lbl_sec_start = g_chk_autostart = nullptr;
-            g_lbl_sec_version = g_changelog = nullptr;
+            g_lbl_sec_version = nullptr;
+            g_lbl_ver_cap = g_lbl_version = nullptr;
+            g_lbl_build_cap = g_lbl_build_info = nullptr;
             g_status = nullptr;
             g_btn_hide = g_btn_quit = nullptr;
+            g_slider_drag = false;
             return 0;
         default:
             break;
@@ -718,9 +1034,7 @@ int yd_settings_create(void) {
         g_scale = dpi > 0 ? static_cast<float>(dpi) / 96.0f : 1.0f;
         if (g_scale < 1.0f) g_scale = 1.0f;
     }
-    g_right_brush = CreateSolidBrush(kRightBg);
-    g_chat_brush = CreateSolidBrush(kChatBg);
-    g_sidebar_mid_brush = CreateSolidBrush(sidebar_bg_at(S(kClientH) / 2));
+    g_card_brush = CreateSolidBrush(kCardBg);
     auto make_font = [](int px, int weight, const wchar_t* face) {
         return CreateFontW(-px, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
@@ -729,7 +1043,16 @@ int yd_settings_create(void) {
     g_font = make_font(S(15), FW_NORMAL, L"Microsoft YaHei");
     g_bold_font = make_font(S(15), FW_SEMIBOLD, L"Microsoft YaHei");
     g_title_font = make_font(S(19), FW_SEMIBOLD, L"Microsoft YaHei");
+    g_big_font = make_font(S(26), FW_SEMIBOLD, L"Microsoft YaHei");
     g_small_font = make_font(S(12), FW_NORMAL, L"Microsoft YaHei");
+
+    WNDCLASSW swc = {};
+    swc.style = CS_HREDRAW | CS_VREDRAW;
+    swc.lpfnWndProc = opacity_slider_proc;
+    swc.hInstance = g_inst;
+    swc.lpszClassName = kSliderClass;
+    swc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32649));
+    RegisterClassW(&swc);
 
     WNDCLASSW wc = {};
     wc.style = CS_HREDRAW | CS_VREDRAW;
@@ -737,11 +1060,12 @@ int yd_settings_create(void) {
     wc.hInstance = g_inst;
     wc.lpszClassName = kClassName;
     wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
-    wc.hbrBackground = g_right_brush;
+    wc.hbrBackground = nullptr;
     wc.hIcon = app_icon();
     RegisterClassW(&wc);
 
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    DWORD style =
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     RECT rc = {0, 0, S(kClientW), S(kClientH)};
     AdjustWindowRectEx(&rc, style, FALSE, 0);
     int w = rc.right - rc.left;
@@ -800,6 +1124,7 @@ void yd_settings_destroy(void) {
     del_font(g_font);
     del_font(g_bold_font);
     del_font(g_title_font);
+    del_font(g_big_font);
     del_font(g_small_font);
     auto del_brush = [](HBRUSH& b) {
         if (b) {
@@ -807,9 +1132,7 @@ void yd_settings_destroy(void) {
             b = nullptr;
         }
     };
-    del_brush(g_right_brush);
-    del_brush(g_chat_brush);
-    del_brush(g_sidebar_mid_brush);
+    del_brush(g_card_brush);
 }
 
 int yd_settings_set_callback(YD_SETTINGS_CALLBACK callback) {
@@ -842,7 +1165,8 @@ void yd_settings_set_language(int lang) {
 void yd_settings_set_opacity(int percent) {
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
-    if (g_slider_opacity) SendMessageW(g_slider_opacity, TBM_SETPOS, TRUE, percent);
+    g_slider_value = percent;
+    if (g_slider_opacity) InvalidateRect(g_slider_opacity, nullptr, FALSE);
     update_opacity_label(percent);
 }
 
@@ -854,17 +1178,23 @@ void yd_settings_set_autostart(int enabled) {
 
 void yd_settings_set_version(const char* text) {
     g_version = to_wide(text);
+    if (g_lbl_version) SetWindowTextW(g_lbl_version, g_version.c_str());
     if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
+void yd_settings_set_build_info(const char* text) {
+    g_build_info = to_wide(text);
+    if (g_lbl_build_info) SetWindowTextW(g_lbl_build_info, g_build_info.c_str());
+}
+
 void yd_settings_set_changelog(const char* text) {
-    std::wstring w = to_wide(text);
-    g_changelog_text = w;
-    if (g_changelog) {
-        SetWindowTextW(g_changelog, w.c_str());
-        SendMessageW(g_changelog, EM_SETSEL, 0, 0);
-        SendMessageW(g_changelog, EM_SCROLLCARET, 0, 0);
-    }
+    g_changelog_text = to_wide(text);
+}
+
+void yd_settings_set_music_dir(const char* path) {
+    g_music_dir = to_wide(path);
+    update_music_path_text();
+    if (g_music_path) InvalidateRect(g_music_path, nullptr, TRUE);
 }
 
 void yd_settings_end_update(void) {
