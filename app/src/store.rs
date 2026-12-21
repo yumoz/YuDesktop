@@ -1,6 +1,6 @@
 //! 格子业务层：新建/重命名/删除/折叠格子、把项目移动进格子目录、排序、便签、主题/语言/透明度持久化。
 //!
-//! 拖入/添加项目采用“移动”语义：源文件被移动到 exe 同目录的 `grids/<grid-id>/`
+//! 拖入/添加项目采用“移动”语义：源文件被移动到运行数据目录下的 `grids/<grid-id>/`
 //! 文件夹中，桌面原图标随之消失；移除项目/删除格子时尽量移回桌面。不会删除用户文件。
 
 use std::ffi::OsStr;
@@ -47,7 +47,7 @@ impl GridStore {
         }
     }
 
-    /// 保存配置到 exe 同目录。
+    /// 保存配置到运行数据目录（默认 `%LOCALAPPDATA%\YuDesktop\grid.json`）。
     pub fn save(&self) -> Result<(), String> {
         self.config
             .save(&self.config_path)
@@ -77,7 +77,7 @@ impl GridStore {
         theme::theme_by_id(&self.config.theme)
     }
 
-    /// 格子文件仓库目录：exe 同目录的 `grids/<grid-id>/`。
+    /// 格子文件仓库目录：运行数据目录下的 `grids/<grid-id>/`。
     pub fn storage_dir(&self, grid_id: &str) -> PathBuf {
         self.config_path
             .parent()
@@ -432,6 +432,59 @@ impl GridStore {
     }
 }
 
+/// 把旧版便携目录（exe 同目录 `grid.json` + `grids/`）的数据迁移到新的运行数据目录。
+///
+/// - 新目录已有 `grid.json` 或旧目录没有配置时不做任何事，返回 `Ok(false)`；
+/// - `grids/` 目录整体搬运（跨卷时复制后删除源），配置中位于旧目录下的项目路径前缀改写为新目录；
+/// - 迁移成功后删除旧 `grid.json`，返回 `Ok(true)`。
+pub fn migrate_legacy_data(legacy_dir: &Path, data_dir: &Path) -> Result<bool, String> {
+    let legacy_cfg = legacy_dir.join("grid.json");
+    let target_cfg = data_dir.join("grid.json");
+    if target_cfg.exists() || !legacy_cfg.exists() {
+        return Ok(false);
+    }
+    let mut cfg = GridConfig::load(&legacy_cfg).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+
+    let legacy_grids = legacy_dir.join("grids");
+    let target_grids = data_dir.join("grids");
+    if legacy_grids.is_dir() && !target_grids.exists() {
+        move_path(&legacy_grids, &target_grids)?;
+    }
+
+    let old_prefix = legacy_dir.to_string_lossy().replace('/', "\\");
+    let new_prefix = data_dir.to_string_lossy().replace('/', "\\");
+    for g in &mut cfg.grids {
+        for it in &mut g.items {
+            it.path = rewrite_prefix(&it.path, &old_prefix, &new_prefix);
+        }
+    }
+    cfg.save(&target_cfg).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&legacy_cfg);
+    Ok(true)
+}
+
+/// 若 path 位于 old_prefix 下，则把前缀替换为 new_prefix（大小写不敏感）。
+fn rewrite_prefix(path: &str, old_prefix: &str, new_prefix: &str) -> String {
+    let p = path.replace('/', "\\");
+    let old_trim = old_prefix.trim_end_matches('\\');
+    if old_trim.is_empty() {
+        return path.to_string();
+    }
+    let Some(head) = p.get(..old_trim.len()) else {
+        return path.to_string();
+    };
+    if !head.eq_ignore_ascii_case(old_trim) {
+        return path.to_string();
+    }
+    let rest = &p[old_trim.len()..];
+    if rest.is_empty() || rest.starts_with('\\') {
+        format!("{new_prefix}{rest}")
+    } else {
+        path.to_string()
+    }
+}
+
 /// path 是否位于 dir 目录内（大小写不敏感，简单前缀判断）。
 fn path_is_within(path: &Path, dir: &Path) -> bool {
     let p = path.to_string_lossy().replace('/', "\\").to_lowercase();
@@ -701,5 +754,67 @@ mod tests {
 
         let reloaded = GridConfig::load(&s.config_path).unwrap();
         assert_eq!(reloaded, s.config);
+    }
+
+    #[test]
+    fn migrate_legacy_data_moves_storage_and_rewrites_paths() {
+        let legacy = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let legacy_dir = legacy.path();
+        let data_dir = data.path().join("YuDesktop");
+
+        let mut cfg = GridConfig::default_grids(0, 0, 1920, 1080);
+        let stored_dir = legacy_dir.join("grids").join("grid-1");
+        std::fs::create_dir_all(&stored_dir).unwrap();
+        let stored_file = stored_dir.join("demo.txt");
+        std::fs::write(&stored_file, "x").unwrap();
+        cfg.add_item("grid-1", &stored_file.to_string_lossy())
+            .unwrap();
+        let outside = std::path::PathBuf::from("C:\\Other\\other.txt");
+        cfg.grids[0].items.push(GridItem {
+            name: "other.txt".to_string(),
+            path: outside.to_string_lossy().into_owned(),
+        });
+        cfg.save(&legacy_dir.join("grid.json")).unwrap();
+
+        assert!(migrate_legacy_data(legacy_dir, &data_dir).unwrap());
+        assert!(!legacy_dir.join("grid.json").exists());
+        assert!(!legacy_dir.join("grids").exists());
+        assert!(data_dir.join("grid.json").exists());
+        let moved = data_dir.join("grids").join("grid-1").join("demo.txt");
+        assert!(moved.exists());
+
+        let loaded = GridConfig::load(&data_dir.join("grid.json")).unwrap();
+        assert_eq!(
+            loaded.grids[0].items[0].path,
+            moved.to_string_lossy().into_owned()
+        );
+        assert_eq!(
+            loaded.grids[0].items[1].path,
+            outside.to_string_lossy().into_owned()
+        );
+
+        // 新配置已存在时不再覆盖/重复迁移
+        assert!(!migrate_legacy_data(legacy_dir, &data_dir).unwrap());
+    }
+
+    #[test]
+    fn rewrite_prefix_handles_case_and_boundaries() {
+        assert_eq!(
+            rewrite_prefix(
+                "C:\\App\\grids\\g1\\a.txt",
+                "c:\\app",
+                "D:\\Data\\YuDesktop"
+            ),
+            "D:\\Data\\YuDesktop\\grids\\g1\\a.txt"
+        );
+        assert_eq!(
+            rewrite_prefix("C:\\Application\\a.txt", "C:\\App", "D:\\Data"),
+            "C:\\Application\\a.txt"
+        );
+        assert_eq!(
+            rewrite_prefix("E:\\Other\\a.txt", "C:\\App", "D:\\Data"),
+            "E:\\Other\\a.txt"
+        );
     }
 }

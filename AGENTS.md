@@ -54,7 +54,7 @@ RUSTFLAGS='-C target-feature=+crt-static' cargo build --release -p yudesktop-app
 
 ## Grids, notes & settings
 
-- Config path: **exe directory** `grid.json`; stored files live in **exe directory `grids/<grid-id>/`** — portable requirement, never `%APPDATA%`.
+- Config + archive data path: **`%LOCALAPPDATA%\YuDesktop`** (`grid.json`, `grids/<grid-id>/`, `CHANGELOG.txt`, `yudesktop.log`) — independent of exe location. Legacy exe-dir `grid.json`/`grids/` is auto-migrated on first run (`store::migrate_legacy_data`, rewrites item path prefixes).
 - `GridConfig` (`core/src/grid.rs`): `grids`, `notes`, `theme`, `language` (`"zh"`/`"en"`), `visible` (global overlay switch), `opacity` (0-100 fill opacity percent).
 - `Grid`: `id`, `title`, `left/top/right/bottom` (virtual-screen physical pixels), `visible`, `collapsed`, `items: Vec<GridItem>`.
 - `GridItem`: `name` (display label, `.lnk`/`.exe` stripped), `path` (absolute path; dedup case-insensitive per grid).

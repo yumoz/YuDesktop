@@ -60,8 +60,9 @@ BYTE* g_bits = nullptr;
 /* Base sizes at 96 DPI; scaled once at window creation (physical pixels). */
 int g_title_h = 26;
 int g_edge = 6;
-int g_min_w = 240;
-int g_min_h = 160;
+int g_min_w = 94;
+int g_min_h = 108;
+int g_mini_w = 220;
 int g_font_h = -14;
 int g_item_font_h = -12;
 int g_pad_x = 8;
@@ -77,7 +78,7 @@ int g_dock_delay_ms = 450;
 int g_title_btn_w = 26;
 
 /* Minimized (collapsed) status panel metrics (scaled). */
-int g_mini_body_h = 150;
+int g_mini_body_h = 164;
 int g_stat_font_h = -22;
 int g_stat_text_h = 26;
 int g_mini_line_h = 17;
@@ -566,6 +567,72 @@ MonRect monitor_for_rect(const GridRect& g) {
     return {0, 0, g_width, g_height};
 }
 
+BOOL CALLBACK enum_monitor_proc(HMONITOR mon, HDC, LPRECT, LPARAM lparam) {
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        auto* out = reinterpret_cast<std::vector<MonRect>*>(lparam);
+        out->push_back({mi.rcMonitor.left - g_origin_x, mi.rcMonitor.top - g_origin_y,
+                        mi.rcMonitor.right - g_origin_x, mi.rcMonitor.bottom - g_origin_y});
+    }
+    return TRUE;
+}
+
+void collect_monitors(std::vector<MonRect>& out) {
+    out.clear();
+    EnumDisplayMonitors(nullptr, nullptr, enum_monitor_proc, reinterpret_cast<LPARAM>(&out));
+}
+
+/* Max grid size: no more than half of any monitor the rect touches. */
+void resize_limits(const GridRect& r, int* max_w, int* max_h) {
+    std::vector<MonRect> mons;
+    collect_monitors(mons);
+    int mw = INT_MAX;
+    int mh = INT_MAX;
+    for (const auto& m : mons) {
+        const bool hit = r.left < m.r && r.right > m.l && r.top < m.b && r.bottom > m.t;
+        if (!hit) continue;
+        mw = std::min(mw, std::max(1, (m.r - m.l) / 2));
+        mh = std::min(mh, std::max(1, (m.b - m.t) / 2));
+    }
+    if (mw == INT_MAX || mh == INT_MAX) {
+        const MonRect m = monitor_for_rect(r);
+        mw = std::max(1, (m.r - m.l) / 2);
+        mh = std::max(1, (m.b - m.t) / 2);
+    }
+    *max_w = std::max(g_min_w, mw);
+    *max_h = std::max(g_min_h, mh);
+}
+
+void collect_align_lines(const std::vector<ydalign::Rect>& targets, std::vector<int>& xs,
+                         std::vector<int>& ys) {
+    xs.clear();
+    ys.clear();
+    for (const auto& t : targets) {
+        xs.push_back(t.left);
+        xs.push_back((t.left + t.right) / 2);
+        xs.push_back(t.right);
+        ys.push_back(t.top);
+        ys.push_back((t.top + t.bottom) / 2);
+        ys.push_back(t.bottom);
+    }
+}
+
+int snap_to_lines(int v, const std::vector<int>& lines, int threshold, int* guide) {
+    int best = threshold + 1;
+    int best_line = INT_MIN;
+    for (int line : lines) {
+        const int d = line - v;
+        const int ad = d < 0 ? -d : d;
+        if (ad <= threshold && ad < best) {
+            best = ad;
+            best_line = line;
+        }
+    }
+    *guide = best_line;
+    return best_line == INT_MIN ? v : best_line;
+}
+
 /* Visible rect: a docked grid shrinks toward its docked edge as slide -> 1. */
 void display_rect(const GridRect& g, int* out_l, int* out_t, int* out_r, int* out_b) {
     int l = g.left;
@@ -577,6 +644,7 @@ void display_rect(const GridRect& g, int* out_l, int* out_t, int* out_r, int* ou
     if (b - t < g_min_h) b = t + g_min_h;
     if (g.collapsed) {
         /* Minimized: fixed compact status panel (time/date/system stats). */
+        if (r - l < g_mini_w) r = l + g_mini_w;
         b = t + g_title_h + g_mini_body_h;
         *out_l = l;
         *out_t = t;
@@ -876,6 +944,42 @@ void ensure_status_timer() {
     }
 }
 
+void stat_bar_color(int pct, int* cr, int* cg, int* cb) {
+    if (pct >= 85) {
+        *cr = 255;
+        *cg = 96;
+        *cb = 96;
+    } else if (pct >= 60) {
+        *cr = 255;
+        *cg = 196;
+        *cb = 90;
+    } else {
+        *cr = 110;
+        *cg = 214;
+        *cb = 150;
+    }
+}
+
+/* Rounded progress bar with translucent track, colored fill and top gloss. */
+void draw_stat_bar(int x, int y, int w, int h, int pct) {
+    if (w < 8 || h < 2) return;
+    const double rad = h * 0.5;
+    fill_round_rect(g_bits, g_width, g_height, x, y, x + w, y + h, rad, 255, 255, 255, 42);
+    const int clamped = std::clamp(pct, 0, 100);
+    int fill_w = static_cast<int>(std::lround(w * clamped / 100.0));
+    if (clamped > 0 && fill_w < h) fill_w = h;
+    if (fill_w > w) fill_w = w;
+    if (fill_w <= 0) return;
+    int cr, cg, cb;
+    stat_bar_color(clamped, &cr, &cg, &cb);
+    fill_round_rect(g_bits, g_width, g_height, x, y, x + fill_w, y + h, rad, cr, cg, cb, 238);
+    const int gloss_h = std::max(1, h / 3);
+    if (h >= 4) {
+        fill_round_rect(g_bits, g_width, g_height, x + 1, y, x + fill_w - 1, y + gloss_h,
+                        gloss_h * 0.5, 255, 255, 255, 70);
+    }
+}
+
 void draw_status_panel(int l, int t, int r, int b) {
     (void)b;
     if (!g_stats.valid) return;
@@ -886,6 +990,7 @@ void draw_status_panel(int l, int t, int r, int b) {
     int y = t + g_title_h + g_item_gap;
     const bool en = g_lang == 1;
     char buf[256] = {0};
+    const int bar_h = std::max(3, g_mini_line_gap * 2);
 
     snprintf(buf, sizeof(buf), "%02d:%02d:%02d", g_stats.hour, g_stats.minute, g_stats.second);
     draw_text_clipped(g_bits, g_width, g_height, x, y, buf, g_theme.title_r, g_theme.title_g,
@@ -901,11 +1006,17 @@ void draw_status_panel(int l, int t, int r, int b) {
                       g_theme.text_b, g_theme.text_a, w, g_mini_line_h, false, g_item_font);
     y += g_mini_line_h + g_mini_line_gap;
 
-    snprintf(buf, sizeof(buf), "CPU  %d%%", static_cast<int>(g_stats.cpu_pct + 0.5));
-    draw_text_clipped(g_bits, g_width, g_height, x, y, buf, g_theme.text_r, g_theme.text_g,
-                      g_theme.text_b, g_theme.text_a, w, g_mini_line_h, false, g_item_font);
+    const int cpu = static_cast<int>(g_stats.cpu_pct + 0.5);
+    int cr, cg, cb;
+    stat_bar_color(cpu, &cr, &cg, &cb);
+    snprintf(buf, sizeof(buf), "CPU  %d%%", cpu);
+    draw_text_clipped(g_bits, g_width, g_height, x, y, buf, cr, cg, cb, g_theme.text_a, w,
+                      g_mini_line_h, false, g_item_font);
     y += g_mini_line_h;
+    draw_stat_bar(x, y, w, bar_h, cpu);
+    y += bar_h + g_mini_line_gap;
 
+    stat_bar_color(g_stats.mem_pct, &cr, &cg, &cb);
     if (en) {
         snprintf(buf, sizeof(buf), "Memory  %llu / %llu MB  (%d%%)", g_stats.mem_used_mb,
                  g_stats.mem_total_mb, g_stats.mem_pct);
@@ -913,10 +1024,13 @@ void draw_status_panel(int l, int t, int r, int b) {
         snprintf(buf, sizeof(buf), "内存  %llu / %llu MB  (%d%%)", g_stats.mem_used_mb,
                  g_stats.mem_total_mb, g_stats.mem_pct);
     }
-    draw_text_clipped(g_bits, g_width, g_height, x, y, buf, g_theme.text_r, g_theme.text_g,
-                      g_theme.text_b, g_theme.text_a, w, g_mini_line_h, false, g_item_font);
+    draw_text_clipped(g_bits, g_width, g_height, x, y, buf, cr, cg, cb, g_theme.text_a, w,
+                      g_mini_line_h, false, g_item_font);
     y += g_mini_line_h;
+    draw_stat_bar(x, y, w, bar_h, g_stats.mem_pct);
+    y += bar_h + g_mini_line_gap;
 
+    stat_bar_color(g_stats.disk_pct, &cr, &cg, &cb);
     if (en) {
         snprintf(buf, sizeof(buf), "Disk %s  free %llu / %llu GB  (%d%%)", g_stats.drive.c_str(),
                  g_stats.disk_free_gb, g_stats.disk_total_gb, g_stats.disk_pct);
@@ -924,9 +1038,11 @@ void draw_status_panel(int l, int t, int r, int b) {
         snprintf(buf, sizeof(buf), "磁盘 %s  可用 %llu / %llu GB  (%d%%)", g_stats.drive.c_str(),
                  g_stats.disk_free_gb, g_stats.disk_total_gb, g_stats.disk_pct);
     }
-    draw_text_clipped(g_bits, g_width, g_height, x, y, buf, g_theme.text_r, g_theme.text_g,
-                      g_theme.text_b, g_theme.text_a, w, g_mini_line_h, false, g_item_font);
+    draw_text_clipped(g_bits, g_width, g_height, x, y, buf, cr, cg, cb, g_theme.text_a, w,
+                      g_mini_line_h, false, g_item_font);
     y += g_mini_line_h;
+    draw_stat_bar(x, y, w, bar_h, g_stats.disk_pct);
+    y += bar_h + g_mini_line_gap;
 
     const unsigned long long up = g_stats.uptime_secs;
     const unsigned long long days = up / 86400ULL;
@@ -1622,19 +1738,89 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                 g.top = g_drag_start_rect.top;
                 g.right = g_drag_start_rect.right;
                 g.bottom = g_drag_start_rect.bottom;
+
+                /* Resize snapping targets: other grids, notes and monitor bounds. */
+                std::vector<ydalign::Rect> targets;
+                targets.reserve(g_grids.size() + g_note_rects.size() + 1);
+                for (int ti = 0; ti < static_cast<int>(g_grids.size()); ++ti) {
+                    if (ti == g_drag_idx) continue;
+                    int tl, tt, tr, tb;
+                    display_rect(g_grids[static_cast<size_t>(ti)], &tl, &tt, &tr, &tb);
+                    targets.push_back({tl, tt, tr, tb});
+                }
+                for (const auto& nr : g_note_rects) targets.push_back(nr);
+                const MonRect mon = monitor_for_rect(g_drag_start_rect);
+                targets.push_back({mon.l, mon.t, mon.r, mon.b});
+                std::vector<int> xs, ys;
+                collect_align_lines(targets, xs, ys);
+
+                int guide_x = INT_MIN;
+                int guide_y = INT_MIN;
+                int nl = g_drag_start_rect.left;
+                int nr = g_drag_start_rect.right;
+                int nt = g_drag_start_rect.top;
+                int nb = g_drag_start_rect.bottom;
                 if (g_resize_flags & 1) {
-                    g.left = std::clamp(g_drag_start_rect.left + dx, 0, g.right - g_min_w);
+                    nl = snap_to_lines(g_drag_start_rect.left + dx, xs, g_align_snap, &guide_x);
                 }
                 if (g_resize_flags & 2) {
-                    g.right = std::clamp(g_drag_start_rect.right + dx, g.left + g_min_w, g_width);
+                    nr = snap_to_lines(g_drag_start_rect.right + dx, xs, g_align_snap, &guide_x);
                 }
                 if (g_resize_flags & 4) {
-                    g.top = std::clamp(g_drag_start_rect.top + dy, 0, g.bottom - g_min_h);
+                    nt = snap_to_lines(g_drag_start_rect.top + dy, ys, g_align_snap, &guide_y);
                 }
                 if (g_resize_flags & 8) {
-                    g.bottom =
-                        std::clamp(g_drag_start_rect.bottom + dy, g.top + g_min_h, g_height);
+                    nb = snap_to_lines(g_drag_start_rect.bottom + dy, ys, g_align_snap, &guide_y);
                 }
+
+                /* Size limits: at least one icon cell, at most half a monitor. */
+                GridRect probe;
+                probe.left = std::min(nl, g_drag_start_rect.right - g_min_w);
+                probe.right = std::max(probe.left + g_min_w, nr);
+                probe.top = std::min(nt, g_drag_start_rect.bottom - g_min_h);
+                probe.bottom = std::max(probe.top + g_min_h, nb);
+                int max_w = g_width;
+                int max_h = g_height;
+                resize_limits(probe, &max_w, &max_h);
+
+                if (g_resize_flags & 1) {
+                    int lo = std::max(0, nr - max_w);
+                    int hi = nr - g_min_w;
+                    if (hi < lo) hi = lo;
+                    const int v = std::clamp(nl, lo, hi);
+                    if (v != nl) guide_x = INT_MIN;
+                    nl = v;
+                }
+                if (g_resize_flags & 2) {
+                    int lo = nl + g_min_w;
+                    int hi = std::min(g_width, nl + max_w);
+                    if (hi < lo) hi = lo;
+                    const int v = std::clamp(nr, lo, hi);
+                    if (v != nr) guide_x = INT_MIN;
+                    nr = v;
+                }
+                if (g_resize_flags & 4) {
+                    int lo = std::max(0, nb - max_h);
+                    int hi = nb - g_min_h;
+                    if (hi < lo) hi = lo;
+                    const int v = std::clamp(nt, lo, hi);
+                    if (v != nt) guide_y = INT_MIN;
+                    nt = v;
+                }
+                if (g_resize_flags & 8) {
+                    int lo = nt + g_min_h;
+                    int hi = std::min(g_height, nt + max_h);
+                    if (hi < lo) hi = lo;
+                    const int v = std::clamp(nb, lo, hi);
+                    if (v != nb) guide_y = INT_MIN;
+                    nb = v;
+                }
+                g.left = nl;
+                g.top = nt;
+                g.right = nr;
+                g.bottom = nb;
+                g_guide_v = guide_x;
+                g_guide_h = guide_y;
             }
             render();
             return 0;
@@ -1799,8 +1985,6 @@ int yd_grid_window_create(void) {
         g_ui_scale = s;
         g_title_h = sc(26);
         g_edge = sc(6);
-        g_min_w = sc(240);
-        g_min_h = sc(160);
         g_font_h = -sc(14);
         g_item_font_h = -sc(12);
         g_pad_x = sc(8);
@@ -1819,12 +2003,16 @@ int yd_grid_window_create(void) {
         g_label_h = sc(17);
         g_corner_pad = sc(6);
         g_title_btn_w = sc(26);
-        g_mini_body_h = sc(150);
+        g_mini_w = sc(220);
+        g_mini_body_h = sc(164);
         g_stat_font_h = -sc(22);
         g_stat_text_h = sc(26);
         g_mini_line_h = sc(17);
         g_mini_line_gap = sc(2);
         g_align_snap = sc(8);
+        /* Min size shows one full icon cell; max is half a monitor. */
+        g_min_w = g_item_cell_w + 2 * g_corner_pad;
+        g_min_h = g_title_h + g_item_gap + g_item_cell_h + g_corner_pad;
     }
     g_title_font = CreateFontW(g_font_h, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,

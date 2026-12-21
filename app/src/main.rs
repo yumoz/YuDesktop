@@ -24,21 +24,41 @@ use yudesktop_native::{
     SETTINGS_ACTION_TOGGLE_OVERLAY,
 };
 
-/// 便携版配置路径：exe 同目录的 grid.json。
-fn config_path() -> PathBuf {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("yudesktop-app.exe"));
-    exe.parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join("grid.json")
+/// 运行数据目录：`%LOCALAPPDATA%\YuDesktop`（C 盘用户目录，移动 exe 后仍可打开已归档格子）。
+fn data_dir() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if !local.trim().is_empty() {
+            return PathBuf::from(local).join("YuDesktop");
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.trim().is_empty() {
+            return PathBuf::from(profile)
+                .join("AppData")
+                .join("Local")
+                .join("YuDesktop");
+        }
+    }
+    exe_dir().join("YuDesktopData")
 }
 
-/// 便携版日志：exe 同目录的 yudesktop.log（无终端时用于排查）。
-fn log_line(msg: &str) {
+/// exe 所在目录（旧版便携数据与日志回退路径）。
+fn exe_dir() -> PathBuf {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("yudesktop-app.exe"));
-    let dir = exe
-        .parent()
+    exe.parent()
         .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 配置文件路径：运行数据目录下的 grid.json。
+fn config_path() -> PathBuf {
+    data_dir().join("grid.json")
+}
+
+/// 运行日志：运行数据目录下的 yudesktop.log（无终端时用于排查）。
+fn log_line(msg: &str) {
+    let dir = data_dir();
+    let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("yudesktop.log");
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -68,6 +88,13 @@ fn changelog_text() -> String {
     format!(
         "YuDesktop v{version} 升级内容\n\
          ============================\n\
+         1. 缩放格子宽高时同样显示对齐参考线并自动吸附（与其它格子、便签及屏幕边缘/中心线对齐）\n\
+         2. 运行数据（grid.json、grids/ 归档文件、日志与 CHANGELOG.txt）改存到 %LOCALAPPDATA%\\YuDesktop，移动 exe 位置后仍能打开原来归档的格子；旧版 exe 同目录数据首次启动自动迁移并改写路径\n\
+         3. 折叠（最小化）状态面板的 CPU / 内存 / 磁盘信息新增彩色图形化进度条，占用越高颜色由绿变橙再变红\n\
+         4. 缩放限制：最小可显示一个图标的宽度与高度（94×108 @96DPI），最大不超过所在屏幕的一半；多屏时不超过所跨越任一屏幕的一半\n\
+         \n\
+         v0.2.1\n\
+         ------\n\
          1. 格子重命名改为原位编辑：菜单「重命名」或双击标题名称，直接在原名称位置输入，回车/失焦保存，Esc 取消（不再弹窗）\n\
          2. 便签与多个格子拖动时支持自动对齐：与其它格子、便签及屏幕边缘/中心线自动吸附，并显示青蓝色对齐参考线提醒\n\
          \n\
@@ -87,13 +114,10 @@ fn changelog_text() -> String {
     )
 }
 
-/// 在 exe 同目录写入 CHANGELOG.txt，记录当前版本升级内容。
+/// 在运行数据目录写入 CHANGELOG.txt，记录当前版本升级内容。
 fn write_changelog_file() {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("yudesktop-app.exe"));
-    let dir = exe
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
+    let dir = data_dir();
+    let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("CHANGELOG.txt");
     let content = format!("\u{feff}{}", changelog_text());
     if let Err(e) = std::fs::write(&path, content) {
@@ -267,6 +291,13 @@ fn main() {
     native::init_dpi_awareness();
     if !native::single_instance_acquire() {
         return;
+    }
+    let data = data_dir();
+    let _ = std::fs::create_dir_all(&data);
+    match store::migrate_legacy_data(&exe_dir(), &data) {
+        Ok(true) => log_line(&format!("已迁移旧版数据到 {}", data.display())),
+        Ok(false) => {}
+        Err(e) => log_line(&format!("迁移旧版数据失败：{e}")),
     }
     let path = config_path();
     log_line(&format!("启动，配置：{}", path.display()));
