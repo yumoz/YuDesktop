@@ -6,8 +6,34 @@
 #include "yudesktop_native.h"
 
 #include <windows.h>
+#include <shlobj.h>
+#include <knownfolders.h>
+
+#include <cstdlib>
+#include <string>
 
 extern "C" {
+
+int yd_desktop_dir(char** out_path) {
+    if (!out_path) return 0;
+    *out_path = nullptr;
+    PWSTR path = nullptr;
+    HRESULT hr = SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &path);
+    if (FAILED(hr) || !path) return 0;
+    std::wstring wide(path);
+    CoTaskMemFree(path);
+    int len = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return 0;
+    char* out = static_cast<char*>(std::malloc(static_cast<size_t>(len)));
+    if (!out) return 0;
+    WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), -1, out, len, nullptr, nullptr);
+    *out_path = out;
+    return 1;
+}
+
+void yd_free_string(char* s) {
+    std::free(s);
+}
 
 void yd_init_dpi_awareness(void) {
     /* PerMonitorV2 = -4: makes all screen/metrics coordinates use real
@@ -50,6 +76,55 @@ int yd_run_message_loop(void) {
 
 void yd_quit_message_loop(void) {
     PostQuitMessage(0);
+}
+
+namespace {
+
+const wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const wchar_t kRunValue[] = L"YuDesktop";
+
+bool current_exe_path(std::wstring& out) {
+    wchar_t buf[4096] = {0};
+    DWORD n = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])));
+    if (n == 0 || n >= sizeof(buf) / sizeof(buf[0])) return false;
+    out.assign(buf, n);
+    return true;
+}
+
+}  // namespace
+
+int yd_autostart_is_enabled(void) {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_READ, &key) != ERROR_SUCCESS) return 0;
+    DWORD type = 0;
+    DWORD size = 0;
+    LONG r = RegQueryValueExW(key, kRunValue, nullptr, &type, nullptr, &size);
+    RegCloseKey(key);
+    return (r == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && size > 0) ? 1 : 0;
+}
+
+int yd_autostart_set(int enable) {
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
+                        nullptr) != ERROR_SUCCESS) {
+        return 0;
+    }
+    LONG r = ERROR_SUCCESS;
+    if (enable) {
+        std::wstring exe;
+        if (!current_exe_path(exe)) {
+            RegCloseKey(key);
+            return 0;
+        }
+        std::wstring cmd = L"\"" + exe + L"\"";
+        r = RegSetValueExW(key, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
+                           static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
+    } else {
+        r = RegDeleteValueW(key, kRunValue);
+        if (r == ERROR_FILE_NOT_FOUND) r = ERROR_SUCCESS;
+    }
+    RegCloseKey(key);
+    return r == ERROR_SUCCESS ? 1 : 0;
 }
 
 }  // extern "C"

@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../native/src/yudesktop_native.cpp");
     println!("cargo:rerun-if-changed=../../native/src/grid_window.cpp");
     println!("cargo:rerun-if-changed=../../native/src/settings_window.cpp");
+    println!("cargo:rerun-if-changed=../../native/src/note_window.cpp");
 
     let mut build = cc::Build::new();
     build
@@ -15,6 +16,7 @@ fn main() {
         .file("../../native/src/yudesktop_native.cpp")
         .file("../../native/src/grid_window.cpp")
         .file("../../native/src/settings_window.cpp")
+        .file("../../native/src/note_window.cpp")
         .warnings(false);
 
     // MSVC 默认 C++14，显式指定 C++17。
@@ -61,4 +63,6 @@ fn main() {
     println!("cargo:rustc-link-lib=user32");
     println!("cargo:rustc-link-lib=gdi32");
     println!("cargo:rustc-link-lib=comdlg32");
+    println!("cargo:rustc-link-lib=comctl32");
+    println!("cargo:rustc-link-lib=advapi32");
 }

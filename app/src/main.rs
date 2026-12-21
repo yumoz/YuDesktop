@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! YuDesktop 原生主程序：桌面格子（收纳应用快捷方式与文件）+ 设置窗口（语言/主题/格子管理）+ 系统托盘。
+//! YuDesktop 原生主程序：桌面格子（收纳应用快捷方式与文件）+ 便签 + 设置窗口（格子设置/语言/启动）+ 系统托盘。
 //!
 //! 发布版以 GUI 子系统运行，双击不出现终端窗口。
 
@@ -8,20 +8,20 @@ mod store;
 use std::ffi::CString;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use store::{GridStore, LANG_EN};
-use yudesktop_core::grid::{truncate_utf8, Grid, GridItem};
+use yudesktop_core::grid::{truncate_utf8, Grid, ItemSortMode};
 use yudesktop_core::theme::{self, GridTheme};
 use yudesktop_native as native;
 use yudesktop_native::{
-    GridEvent, SettingsEvent, YdGridItemRef, YdGridRect, YdGridTheme, GRID_EVENT_HIDE,
-    GRID_EVENT_NEW_GRID, GRID_EVENT_OPEN_SETTINGS, GRID_EVENT_RECT_CHANGED, GRID_EVENT_REMOVE_ITEM,
-    SETTINGS_ACTION_ADD_ITEM, SETTINGS_ACTION_DELETE_GRID, SETTINGS_ACTION_NEW_GRID,
-    SETTINGS_ACTION_QUIT, SETTINGS_ACTION_REMOVE_ITEM, SETTINGS_ACTION_RENAME_GRID,
-    SETTINGS_ACTION_SELECT_GRID, SETTINGS_ACTION_SET_LANGUAGE, SETTINGS_ACTION_SET_THEME,
-    SETTINGS_ACTION_TOGGLE_GRID, SETTINGS_ACTION_TOGGLE_OVERLAY,
+    GridEvent, NoteEvent, SettingsEvent, YdGridItemRef, YdGridRect, YdGridTheme, YdNote,
+    GRID_EVENT_DELETE_GRID, GRID_EVENT_NEW_GRID, GRID_EVENT_NEW_NOTE, GRID_EVENT_OPEN_SETTINGS,
+    GRID_EVENT_RECT_CHANGED, GRID_EVENT_REMOVE_ITEM, GRID_EVENT_SET_OPACITY, GRID_EVENT_SET_THEME,
+    GRID_EVENT_SORT_ITEMS, GRID_EVENT_TOGGLE_COLLAPSE, NOTE_ACTION_DELETE, NOTE_ACTION_RECT,
+    NOTE_ACTION_TEXT, SETTINGS_ACTION_QUIT, SETTINGS_ACTION_SET_AUTOSTART,
+    SETTINGS_ACTION_SET_LANGUAGE, SETTINGS_ACTION_SET_OPACITY, SETTINGS_ACTION_SET_THEME,
+    SETTINGS_ACTION_TOGGLE_OVERLAY,
 };
 
 /// 便携版配置路径：exe 同目录的 grid.json。
@@ -69,6 +69,7 @@ fn to_native_rect(g: &Grid) -> YdGridRect {
         top: g.top,
         right: g.right,
         bottom: g.bottom,
+        collapsed: if g.collapsed { 1 } else { 0 },
         title: [0; 128],
     };
     let title = truncate_utf8(&g.title, 120);
@@ -82,16 +83,17 @@ fn to_native_rect(g: &Grid) -> YdGridRect {
     rect
 }
 
-fn to_native_theme(t: &GridTheme) -> YdGridTheme {
+fn to_native_theme(t: &GridTheme, opacity: u8) -> YdGridTheme {
+    let a = |alpha: u8| i32::from(theme::scale_alpha(alpha, opacity));
     YdGridTheme {
         fill_r: t.fill.r as i32,
         fill_g: t.fill.g as i32,
         fill_b: t.fill.b as i32,
-        fill_a: t.fill.a as i32,
+        fill_a: a(t.fill.a),
         border_r: t.border.r as i32,
         border_g: t.border.g as i32,
         border_b: t.border.b as i32,
-        border_a: t.border.a as i32,
+        border_a: a(t.border.a),
         title_r: t.title.r as i32,
         title_g: t.title.g as i32,
         title_b: t.title.b as i32,
@@ -103,20 +105,27 @@ fn to_native_theme(t: &GridTheme) -> YdGridTheme {
         hover_r: t.hover.r as i32,
         hover_g: t.hover.g as i32,
         hover_b: t.hover.b as i32,
-        hover_a: t.hover.a as i32,
+        hover_a: a(t.hover.a),
     }
 }
 
-/// 把主题同步给格子覆盖窗口。
+/// 把主题（含透明度）同步给格子覆盖窗口。
 fn apply_theme(store: &GridStore) {
-    let _ = native::grid_window_set_theme(&to_native_theme(store.theme()));
+    let theme_idx = theme::THEMES
+        .iter()
+        .position(|t| t.id == store.config.theme)
+        .unwrap_or(0) as i32;
+    let _ = native::grid_window_set_appearance(theme_idx, i32::from(store.config.opacity));
+    let theme = to_native_theme(store.theme(), store.config.opacity);
+    let _ = native::grid_window_set_theme(&theme);
 }
 
-/// 把语言同步给设置窗口与格子右键菜单。
+/// 把语言同步给设置窗口、格子右键菜单与便签标题。
 fn apply_language(store: &GridStore) {
     let lang = store.lang();
     native::settings_set_language(lang);
     let _ = native::grid_window_set_language(lang);
+    let _ = native::notes_set_language(lang);
 }
 
 /// 把当前可见格子及其项目交给覆盖窗口绘制。
@@ -154,19 +163,45 @@ fn refresh_grid(store: &GridStore) {
     let _ = native::grid_window_set_items(&refs);
 }
 
-fn clamp_selected(store: &GridStore, selected: usize) -> usize {
-    if store.config.grids.is_empty() {
-        0
-    } else {
-        selected.min(store.config.grids.len() - 1)
+/// 把便签列表同步给原生层（创建/更新/销毁便签窗口）。
+fn refresh_notes(store: &GridStore) {
+    let mut id_buf: Vec<CString> = Vec::with_capacity(store.config.notes.len());
+    let mut text_buf: Vec<CString> = Vec::with_capacity(store.config.notes.len());
+    for n in &store.config.notes {
+        id_buf.push(CString::new(n.id.as_str()).unwrap_or_default());
+        text_buf.push(CString::new(n.text.as_str()).unwrap_or_default());
     }
+    let refs: Vec<YdNote> = store
+        .config
+        .notes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let mut id = [0i8; 64];
+            let bytes = id_buf[i].as_bytes_with_nul();
+            let len = bytes.len().min(id.len());
+            for (dst, src) in id[..len].iter_mut().zip(bytes[..len].iter()) {
+                *dst = *src as i8;
+            }
+            YdNote {
+                id,
+                left: n.left,
+                top: n.top,
+                right: n.right,
+                bottom: n.bottom,
+                text: text_buf[i].as_ptr(),
+            }
+        })
+        .collect();
+    let _ = native::notes_sync(&refs);
 }
 
-/// 刷新设置窗口：主题下拉、格子列表、所选格子的项目列表。
-fn refresh_settings_ui(store: &GridStore, selected: usize) {
+/// 刷新设置窗口：主题下拉、透明度滑条、语言与界面文案。
+fn refresh_settings_ui(store: &GridStore) {
     let lang = store.lang();
     native::settings_begin_update();
     native::settings_set_language(lang);
+    native::settings_set_opacity(i32::from(store.config.opacity));
 
     for t in theme::THEMES {
         native::settings_add_theme(t.name(lang));
@@ -176,28 +211,8 @@ fn refresh_settings_ui(store: &GridStore, selected: usize) {
         .position(|t| t.id == store.config.theme)
         .unwrap_or(0);
     native::settings_set_theme(theme_idx as i32);
-
-    for g in &store.config.grids {
-        let marker = if g.visible { "●" } else { "○" };
-        let label = format!("{} {}  ({})", marker, g.title, g.items.len());
-        native::settings_add_grid(&label);
-    }
-
-    let selected = clamp_selected(store, selected);
-    if let Some(g) = store.config.grids.get(selected) {
-        for it in &g.items {
-            native::settings_add_item(&it.name, &it.path);
-        }
-        native::settings_set_title_text(&g.title);
-    } else {
-        native::settings_set_title_text("");
-    }
-    let sel_index = if store.config.grids.is_empty() {
-        -1
-    } else {
-        selected as i32
-    };
-    native::settings_select_grid(sel_index);
+    native::settings_set_autostart(native::autostart_is_enabled());
+    native::settings_set_version(&format!("YuDesktop v{}", env!("CARGO_PKG_VERSION")));
     native::settings_end_update();
 }
 
@@ -238,12 +253,13 @@ fn main() {
         let _ = c.save(&path);
         c
     };
-    let initial_selected = config.grids.iter().position(|g| g.visible).unwrap_or(0);
 
     let store = Arc::new(Mutex::new(GridStore::new(config, path, screen)));
-    let selected = Arc::new(AtomicI32::new(initial_selected as i32));
+    if let Ok(mut g) = store.lock() {
+        g.restore_dir = native::desktop_dir().ok();
+    }
 
-    // 格子覆盖窗口
+    // 格子覆盖窗口 + 便签窗口
     if native::grid_window_create().is_ok() {
         if let Ok(g) = store.lock() {
             apply_theme(&g);
@@ -254,11 +270,14 @@ fn main() {
     } else {
         log_line("格子窗口创建失败");
     }
+    if let Ok(g) = store.lock() {
+        let _ = native::notes_set_language(g.lang());
+        refresh_notes(&g);
+    }
 
-    // 格子交互回调：拖动/缩放、隐藏、移除项目、新建格子、打开设置
+    // 格子交互回调（外观、排序、新建/删除格子、便签、项目移除）
     {
         let cb_store = Arc::clone(&store);
-        let cb_selected = Arc::clone(&selected);
         if let Err(e) = native::grid_window_set_callback(move |event: GridEvent| {
             if event.kind == GRID_EVENT_OPEN_SETTINGS {
                 native::settings_show();
@@ -266,6 +285,7 @@ fn main() {
             }
             let mut status = String::new();
             if let Ok(mut g) = cb_store.lock() {
+                let lang = g.lang();
                 match event.kind {
                     GRID_EVENT_RECT_CHANGED => {
                         if let Err(e) = g.update_visible_rect(
@@ -275,24 +295,61 @@ fn main() {
                             status = e;
                         }
                     }
-                    GRID_EVENT_HIDE => match g.hide_visible_grid(event.index.max(0) as usize) {
-                        Ok(Some(title)) => {
-                            refresh_grid(&g);
-                            let sel = clamp_selected(
-                                &g,
-                                cb_selected.load(Ordering::SeqCst).max(0) as usize,
-                            );
-                            cb_selected.store(sel as i32, Ordering::SeqCst);
-                            refresh_settings_ui(&g, sel);
-                            status = txt(
-                                g.lang(),
-                                format!("已隐藏格子「{title}」"),
-                                format!("Hid grid \"{title}\""),
-                            );
+                    GRID_EVENT_DELETE_GRID => {
+                        match g.delete_visible_grid(event.index.max(0) as usize) {
+                            Ok(Some(title)) => {
+                                refresh_grid(&g);
+                                status = txt(
+                                    lang,
+                                    format!("已删除格子「{title}」（文件已移回桌面）"),
+                                    format!(
+                                        "Deleted grid \"{title}\" (files moved back to desktop)"
+                                    ),
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(e) => status = e,
                         }
-                        Ok(None) => {}
-                        Err(e) => status = e,
-                    },
+                    }
+                    GRID_EVENT_TOGGLE_COLLAPSE => {
+                        match g.toggle_visible_collapsed(event.index.max(0) as usize) {
+                            Ok(Some((collapsed, title))) => {
+                                refresh_grid(&g);
+                                status = txt(
+                                    lang,
+                                    format!(
+                                        "「{title}」已{}",
+                                        if collapsed { "折叠" } else { "展开" }
+                                    ),
+                                    format!(
+                                        "\"{title}\" {}",
+                                        if collapsed { "collapsed" } else { "expanded" }
+                                    ),
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(e) => status = e,
+                        }
+                    }
+                    GRID_EVENT_SORT_ITEMS => {
+                        match g.sort_items_visible(event.index.max(0) as usize, event.left) {
+                            Ok(Some((count, title))) => {
+                                refresh_grid(&g);
+                                let (zh_mode, en_mode) = match ItemSortMode::from_code(event.left) {
+                                    ItemSortMode::Name => ("名称", "name"),
+                                    ItemSortMode::Kind => ("类型", "type"),
+                                    ItemSortMode::Modified => ("修改时间", "modified time"),
+                                };
+                                status = txt(
+                                    lang,
+                                    format!("「{title}」已按{zh_mode}对齐排序（{count} 项）"),
+                                    format!("\"{title}\" sorted by {en_mode} ({count} items)"),
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(e) => status = e,
+                        }
+                    }
                     GRID_EVENT_REMOVE_ITEM => {
                         match g.remove_item_from_visible(
                             event.index.max(0) as usize,
@@ -300,15 +357,10 @@ fn main() {
                         ) {
                             Ok(Some(rem)) => {
                                 refresh_grid(&g);
-                                let sel = clamp_selected(
-                                    &g,
-                                    cb_selected.load(Ordering::SeqCst).max(0) as usize,
-                                );
-                                refresh_settings_ui(&g, sel);
                                 status = txt(
-                                    g.lang(),
-                                    format!("已从「{}」移除「{}」", rem.grid_title, rem.name),
-                                    format!("Removed \"{}\" from \"{}\"", rem.name, rem.grid_title),
+                                    lang,
+                                    format!("已从「{}」移出「{}」", rem.grid_title, rem.name),
+                                    format!("Moved \"{}\" out of \"{}\"", rem.name, rem.grid_title),
                                 );
                             }
                             Ok(None) => {}
@@ -318,8 +370,6 @@ fn main() {
                     GRID_EVENT_NEW_GRID => match g.create_grid(None) {
                         Ok(idx) => {
                             refresh_grid(&g);
-                            cb_selected.store(idx as i32, Ordering::SeqCst);
-                            refresh_settings_ui(&g, idx);
                             let title = g
                                 .config
                                 .grids
@@ -327,13 +377,44 @@ fn main() {
                                 .map(|x| x.title.clone())
                                 .unwrap_or_default();
                             status = txt(
-                                g.lang(),
+                                lang,
                                 format!("已新建格子「{title}」"),
                                 format!("Created grid \"{title}\""),
                             );
                         }
                         Err(e) => status = e,
                     },
+                    GRID_EVENT_NEW_NOTE => match g.create_note() {
+                        Ok(_) => {
+                            refresh_notes(&g);
+                            status =
+                                txt(lang, "已新建便签".to_string(), "Created note".to_string());
+                        }
+                        Err(e) => status = e,
+                    },
+                    GRID_EVENT_SET_THEME => {
+                        if let Ok(t) = g.set_theme_index(event.index.max(0) as usize) {
+                            apply_theme(&g);
+                            refresh_settings_ui(&g);
+                            let name = t.name(lang);
+                            status = txt(
+                                lang,
+                                format!("已应用主题「{name}」"),
+                                format!("Theme applied: {name}"),
+                            );
+                        }
+                    }
+                    GRID_EVENT_SET_OPACITY => {
+                        if let Ok(v) = g.set_opacity(event.index) {
+                            apply_theme(&g);
+                            native::settings_set_opacity(i32::from(v));
+                            status = txt(
+                                lang,
+                                format!("格子透明度：{v}%"),
+                                format!("Grid opacity: {v}%"),
+                            );
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -343,30 +424,25 @@ fn main() {
         }
     }
 
-    // 文件拖放到格子：添加到对应格子
+    // 文件拖放到格子：移动进格子目录并登记
     {
         let drop_store = Arc::clone(&store);
-        let drop_selected = Arc::clone(&selected);
         if let Err(e) = native::grid_window_set_drop_callback(move |grid_index, path| {
             let mut status = String::new();
             if let Ok(mut g) = drop_store.lock() {
+                let lang = g.lang();
                 match g.add_item_to_visible(grid_index.max(0) as usize, &path) {
                     Ok(Some(out)) => {
                         refresh_grid(&g);
-                        let sel = clamp_selected(
-                            &g,
-                            drop_selected.load(Ordering::SeqCst).max(0) as usize,
-                        );
-                        refresh_settings_ui(&g, sel);
                         if out.added {
                             status = txt(
-                                g.lang(),
-                                format!("已添加「{}」到「{}」", out.name, out.grid_title),
-                                format!("Added \"{}\" to \"{}\"", out.name, out.grid_title),
+                                lang,
+                                format!("已移动「{}」到「{}」", out.name, out.grid_title),
+                                format!("Moved \"{}\" into \"{}\"", out.name, out.grid_title),
                             );
                         } else {
                             status = txt(
-                                g.lang(),
+                                lang,
                                 format!("「{}」已在「{}」中", out.name, out.grid_title),
                                 format!("\"{}\" is already in \"{}\"", out.name, out.grid_title),
                             );
@@ -382,162 +458,58 @@ fn main() {
         }
     }
 
-    // 设置窗口回调：语言、主题、格子管理
+    // 便签回调：文本/位置保存与删除
+    {
+        let note_store = Arc::clone(&store);
+        if let Err(e) = native::notes_set_callback(move |ev: NoteEvent| {
+            let mut status = String::new();
+            if let Ok(mut g) = note_store.lock() {
+                let lang = g.lang();
+                match ev.action {
+                    NOTE_ACTION_RECT => {
+                        if let Err(e) =
+                            g.update_note_rect(&ev.id, (ev.left, ev.top, ev.right, ev.bottom))
+                        {
+                            status = e;
+                        }
+                    }
+                    NOTE_ACTION_TEXT => {
+                        if let Err(e) = g.update_note_text(&ev.id, &ev.text) {
+                            status = e;
+                        }
+                    }
+                    NOTE_ACTION_DELETE => match g.delete_note(&ev.id) {
+                        Ok(true) => {
+                            refresh_notes(&g);
+                            status =
+                                txt(lang, "已删除便签".to_string(), "Note deleted".to_string());
+                        }
+                        Ok(false) => {}
+                        Err(e) => status = e,
+                    },
+                    _ => {}
+                }
+            }
+            notify_status(&status);
+        }) {
+            log_line(&format!("便签回调安装失败：{}", e));
+        }
+    }
+
+    // 设置窗口回调：主题、语言、透明度、托盘显隐、退出
     {
         let set_store = Arc::clone(&store);
-        let set_selected = Arc::clone(&selected);
         if let Err(e) = native::settings_set_callback(move |ev: SettingsEvent| {
             let idx = ev.index.max(0) as usize;
             let mut status = String::new();
             match ev.action {
-                SETTINGS_ACTION_SELECT_GRID => {
-                    set_selected.store(ev.index, Ordering::SeqCst);
-                    if let Ok(g) = set_store.lock() {
-                        refresh_settings_ui(&g, idx);
-                    }
-                }
-                SETTINGS_ACTION_NEW_GRID => {
-                    let mut new_sel = idx;
-                    if let Ok(mut g) = set_store.lock() {
-                        match g.create_grid(None) {
-                            Ok(i) => {
-                                new_sel = i;
-                                refresh_grid(&g);
-                                refresh_settings_ui(&g, i);
-                                let title = g
-                                    .config
-                                    .grids
-                                    .get(i)
-                                    .map(|x| x.title.clone())
-                                    .unwrap_or_default();
-                                status = txt(
-                                    g.lang(),
-                                    format!("已新建格子「{title}」"),
-                                    format!("Created grid \"{title}\""),
-                                );
-                            }
-                            Err(e) => status = e,
-                        }
-                    }
-                    set_selected.store(new_sel as i32, Ordering::SeqCst);
-                }
-                SETTINGS_ACTION_RENAME_GRID => {
-                    if let Ok(mut g) = set_store.lock() {
-                        match g.rename_grid(idx, &ev.name) {
-                            Ok(title) => {
-                                refresh_settings_ui(&g, idx);
-                                status = txt(
-                                    g.lang(),
-                                    format!("已重命名为「{title}」"),
-                                    format!("Renamed to \"{title}\""),
-                                );
-                            }
-                            Err(e) => {
-                                refresh_settings_ui(&g, idx);
-                                status = e;
-                            }
-                        }
-                    }
-                }
-                SETTINGS_ACTION_DELETE_GRID => {
-                    let mut new_sel = idx;
-                    if let Ok(mut g) = set_store.lock() {
-                        match g.delete_grid(idx) {
-                            Ok(title) => {
-                                new_sel = clamp_selected(
-                                    &g,
-                                    set_selected.load(Ordering::SeqCst).max(0) as usize,
-                                );
-                                refresh_grid(&g);
-                                refresh_settings_ui(&g, new_sel);
-                                status = txt(
-                                    g.lang(),
-                                    format!("已删除格子「{title}」"),
-                                    format!("Deleted grid \"{title}\""),
-                                );
-                            }
-                            Err(e) => status = e,
-                        }
-                    }
-                    set_selected.store(new_sel as i32, Ordering::SeqCst);
-                }
-                SETTINGS_ACTION_TOGGLE_GRID => {
-                    if let Ok(mut g) = set_store.lock() {
-                        match g.toggle_grid(idx) {
-                            Ok((visible, title)) => {
-                                refresh_grid(&g);
-                                refresh_settings_ui(&g, idx);
-                                status = if visible {
-                                    txt(
-                                        g.lang(),
-                                        format!("「{title}」已显示"),
-                                        format!("\"{title}\" shown"),
-                                    )
-                                } else {
-                                    txt(
-                                        g.lang(),
-                                        format!("「{title}」已隐藏"),
-                                        format!("\"{title}\" hidden"),
-                                    )
-                                };
-                            }
-                            Err(e) => status = e,
-                        }
-                    }
-                }
-                SETTINGS_ACTION_ADD_ITEM => {
-                    if let Ok(mut g) = set_store.lock() {
-                        match g.add_item(idx, &ev.name) {
-                            Ok(out) => {
-                                refresh_grid(&g);
-                                refresh_settings_ui(&g, idx);
-                                if out.added {
-                                    status = txt(
-                                        g.lang(),
-                                        format!("已添加「{}」到「{}」", out.name, out.grid_title),
-                                        format!("Added \"{}\" to \"{}\"", out.name, out.grid_title),
-                                    );
-                                } else {
-                                    status = txt(
-                                        g.lang(),
-                                        format!("「{}」已在「{}」中", out.name, out.grid_title),
-                                        format!(
-                                            "\"{}\" is already in \"{}\"",
-                                            out.name, out.grid_title
-                                        ),
-                                    );
-                                }
-                            }
-                            Err(e) => status = e,
-                        }
-                    }
-                }
-                SETTINGS_ACTION_REMOVE_ITEM => {
-                    if let Ok(mut g) = set_store.lock() {
-                        match g.remove_item(idx, &ev.name) {
-                            Ok(true) => {
-                                refresh_grid(&g);
-                                refresh_settings_ui(&g, idx);
-                                let name = GridItem::from_path(&ev.name).name;
-                                status = txt(
-                                    g.lang(),
-                                    format!("已移除「{name}」"),
-                                    format!("Removed \"{name}\""),
-                                );
-                            }
-                            Ok(false) => {}
-                            Err(e) => status = e,
-                        }
-                    }
-                }
                 SETTINGS_ACTION_SET_THEME => {
-                    let sel = set_selected.load(Ordering::SeqCst).max(0) as usize;
                     if let Ok(mut g) = set_store.lock() {
                         let lang = g.lang();
                         match g.set_theme_index(idx) {
                             Ok(t) => {
                                 apply_theme(&g);
-                                refresh_settings_ui(&g, sel);
+                                refresh_settings_ui(&g);
                                 let name = t.name(lang);
                                 status = txt(
                                     lang,
@@ -550,12 +522,11 @@ fn main() {
                     }
                 }
                 SETTINGS_ACTION_SET_LANGUAGE => {
-                    let sel = set_selected.load(Ordering::SeqCst).max(0) as usize;
                     if let Ok(mut g) = set_store.lock() {
                         match g.set_language_code(ev.index) {
                             Ok(_) => {
                                 apply_language(&g);
-                                refresh_settings_ui(&g, sel);
+                                refresh_settings_ui(&g);
                                 status = txt(
                                     g.lang(),
                                     "语言已切换为简体中文".to_string(),
@@ -566,15 +537,56 @@ fn main() {
                         }
                     }
                 }
+                SETTINGS_ACTION_SET_OPACITY => {
+                    if let Ok(mut g) = set_store.lock() {
+                        let lang = g.lang();
+                        match g.set_opacity(ev.index) {
+                            Ok(v) => {
+                                apply_theme(&g);
+                                native::settings_set_opacity(i32::from(v));
+                                status = txt(
+                                    lang,
+                                    format!("格子透明度：{v}%"),
+                                    format!("Grid opacity: {v}%"),
+                                );
+                            }
+                            Err(e) => status = e,
+                        }
+                    }
+                }
+                SETTINGS_ACTION_SET_AUTOSTART => {
+                    let enable = ev.index != 0;
+                    let ok = native::autostart_set(enable);
+                    native::settings_set_autostart(native::autostart_is_enabled());
+                    if let Ok(g) = set_store.lock() {
+                        let lang = g.lang();
+                        status = if ok {
+                            txt(
+                                lang,
+                                format!("开机自启动已{}", if enable { "开启" } else { "关闭" }),
+                                format!(
+                                    "Autostart {}",
+                                    if enable { "enabled" } else { "disabled" }
+                                ),
+                            )
+                        } else {
+                            txt(
+                                lang,
+                                "设置开机自启动失败".to_string(),
+                                "Failed to update autostart".to_string(),
+                            )
+                        };
+                    }
+                }
                 SETTINGS_ACTION_TOGGLE_OVERLAY => {
                     if let Ok(mut g) = set_store.lock() {
+                        let lang = g.lang();
                         match g.toggle_overlay() {
                             Ok(v) => {
                                 let _ = native::grid_window_set_visible(v);
-                                let sel = set_selected.load(Ordering::SeqCst).max(0) as usize;
-                                refresh_settings_ui(&g, sel);
+                                refresh_settings_ui(&g);
                                 status = txt(
-                                    g.lang(),
+                                    lang,
                                     format!("桌面格子已{}", if v { "显示" } else { "隐藏" }),
                                     format!("Grids {}", if v { "shown" } else { "hidden" }),
                                 );
@@ -599,11 +611,12 @@ fn main() {
     if native::settings_create().is_ok() {
         if let Ok(g) = store.lock() {
             apply_language(&g);
-            refresh_settings_ui(&g, initial_selected);
+            refresh_notes(&g);
+            refresh_settings_ui(&g);
             notify_status(&txt(
                 g.lang(),
-                "就绪：在设置中管理格子；桌面双击格子内图标即可打开，也可直接把文件拖进格子".to_string(),
-                "Ready: manage grids in settings; double-click items on the desktop to open, or drag files into a grid".to_string(),
+                "就绪：设置中可修改主题/透明度/语言；格子右上角菜单可新建格子、便签、外观、排序，拖到左右屏幕边缘自动隐藏".to_string(),
+                "Ready: adjust theme/opacity/language in settings; use the top-right grid menu for new grid/note/appearance/sort; drag a grid to the left/right screen edge to auto-hide".to_string(),
             ));
         }
         native::settings_show();
@@ -619,5 +632,7 @@ fn main() {
     native::grid_window_clear_callback();
     native::grid_window_clear_drop_callback();
     native::grid_window_destroy();
+    native::notes_clear_callback();
+    native::notes_destroy_all();
     log_line("已退出");
 }

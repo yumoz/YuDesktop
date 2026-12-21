@@ -41,6 +41,8 @@ YD_GRID_DROP_CALLBACK g_drop_cb = nullptr;
 
 YD_GRID_THEME g_theme = {90, 140, 220, 34, 110, 165, 240, 185, 245, 249, 255, 245,
                          245, 249, 255, 235, 150, 195, 255, 62};
+int g_theme_index = 0;
+int g_opacity = 100;
 
 /* Persistent 32bpp DIB canvas used for UpdateLayeredWindow. */
 HDC g_mem_dc = nullptr;
@@ -65,6 +67,7 @@ int g_move_slop = 3;
 int g_handle_grip = 4;
 int g_handle_grip_len = 26;
 int g_dock_delay_ms = 450;
+int g_title_btn_w = 26;
 
 /* Item tile metrics (scaled). */
 int g_icon_px = 40;
@@ -76,6 +79,7 @@ int g_corner_pad = 6;
 
 HFONT g_title_font = nullptr;
 HFONT g_item_font = nullptr;
+HFONT g_symbol_font = nullptr;
 
 constexpr UINT_PTR YD_TIMER_DOCK = 1;
 
@@ -90,6 +94,7 @@ struct GridRect {
     int right = 0;
     int bottom = 0;
     char title[128] = {};
+    bool collapsed = false;
     std::vector<GridItem> items;
     /* Runtime-only docking state (never written back to grid.json). */
     int dock = 0;             /* 0 none, 1 left, 2 right, 3 top, 4 bottom */
@@ -112,6 +117,8 @@ enum Zone {
     ZONE_DRAG,
     ZONE_RESIZE,
     ZONE_INTERIOR,
+    ZONE_COLLAPSE,
+    ZONE_MENU,
 };
 
 int g_drag_idx = -1;
@@ -548,6 +555,9 @@ void display_rect(const GridRect& g, int* out_l, int* out_t, int* out_r, int* ou
                 break;
         }
     }
+    if (g.collapsed) {
+        b = t + g_title_h;
+    }
     *out_l = l;
     *out_t = t;
     *out_r = r;
@@ -580,7 +590,7 @@ int detect_edge_dock(const GridRect& g) {
     return 0;
 }
 
-/* Snap a dragged rect to the nearest monitor edge when close enough. */
+/* Snap a dragged rect to the nearest monitor edge (left/right/top/bottom). */
 int apply_dock_snap(GridRect& g) {
     const MonRect m = monitor_for_rect(g);
     const int w = g.right - g.left;
@@ -590,12 +600,11 @@ int apply_dock_snap(GridRect& g) {
     int dock = 0;
     for (int i = 0; i < 4; ++i) {
         const int d = std::max(0, dist[i]);
-        if (d < best) {
+        if (d <= g_dock_snap && d < best) {
             best = d;
             dock = i + 1;
         }
     }
-    if (best > g_dock_snap) return 0;
     switch (dock) {
         case 1:
             g.left = m.l;
@@ -659,7 +668,7 @@ bool item_cell_rect(int l, int t, int r, int b, int item_count, int idx, int* ox
 int item_at(int grid_index, int x, int y) {
     if (grid_index < 0 || grid_index >= static_cast<int>(g_grids.size())) return -1;
     const GridRect& g = g_grids[static_cast<size_t>(grid_index)];
-    if (g.slide > 0.05) return -1;
+    if (g.slide > 0.05 || g.collapsed) return -1;
     int l, t, r, b;
     display_rect(g, &l, &t, &r, &b);
     if (y < t + g_title_h) return -1;
@@ -711,7 +720,10 @@ void render() {
 
         /* Rounded border */
         const double border_w = 2.0;
-        const int border_a = (static_cast<int>(gi) == g_drag_idx) ? 235 : g_theme.border_a;
+        const int border_a =
+            (static_cast<int>(gi) == g_drag_idx)
+                ? std::min(255, g_theme.border_a + 40 * g_opacity / 100)
+                : g_theme.border_a;
         stroke_round_rect(g_bits, g_width, g_height, l, t, r, b, rad, border_w, g_theme.border_r,
                           g_theme.border_g, g_theme.border_b, border_a);
 
@@ -721,24 +733,37 @@ void render() {
             const int div_l = l + static_cast<int>(rad);
             const int div_r = r - static_cast<int>(rad);
             if (div_r > div_l) {
-                const int div_a = std::max(30, g_theme.border_a / 3);
+                const int div_a = g_theme.border_a / 3;
                 for (int y = div_y; y < div_y + 1; ++y) {
                     for (int x = div_l; x < div_r; ++x) {
-                        blend_px_alpha(g_bits, g_width, g_height, x, y, g_theme.border_r,
-                                       g_theme.border_g, g_theme.border_b, div_a);
+                        if (div_a > 0) {
+                            blend_px_alpha(g_bits, g_width, g_height, x, y, g_theme.border_r,
+                                           g_theme.border_g, g_theme.border_b, div_a);
+                        }
                     }
                 }
             }
 
-            /* Title */
-            const int title_w = (r - l) - 2 * g_pad_x;
+            /* Title + top-left collapse button + top-right settings menu button */
+            const int btn_w = g_title_btn_w;
+            const int title_x = l + btn_w + 2;
+            const int title_w = (r - l) - 2 * btn_w - 4;
             const int title_text_h = g_title_h - 2 * g_pad_y;
-            draw_text_clipped(g_bits, g_width, g_height, l + g_pad_x, t + g_pad_y, g.title,
+            if (title_w > 8) {
+                draw_text_clipped(g_bits, g_width, g_height, title_x, t + g_pad_y, g.title,
+                                  g_theme.title_r, g_theme.title_g, g_theme.title_b,
+                                  g_theme.title_a, title_w, title_text_h, false, g_title_font);
+            }
+            draw_text_clipped(g_bits, g_width, g_height, l, t + 2,
+                              g.collapsed ? "\xE2\x96\xB8" : "\xE2\x96\xBE", g_theme.title_r,
+                              g_theme.title_g, g_theme.title_b, g_theme.title_a, btn_w,
+                              g_title_h - 4, true, g_symbol_font);
+            draw_text_clipped(g_bits, g_width, g_height, r - btn_w, t + 2, "\xE2\x9A\x99",
                               g_theme.title_r, g_theme.title_g, g_theme.title_b,
-                              g_theme.title_a, title_w, title_text_h, false, g_title_font);
+                              g_theme.title_a, btn_w, g_title_h - 4, true, g_symbol_font);
 
-            /* Items */
-            const int count = static_cast<int>(g.items.size());
+            /* Items (hidden while the grid is collapsed) */
+            const int count = g.collapsed ? 0 : static_cast<int>(g.items.size());
             for (int ii = 0; ii < count; ++ii) {
                 int cx = 0, cy = 0;
                 if (!item_cell_rect(l, t, r, b, count, ii, &cx, &cy)) break;
@@ -806,6 +831,23 @@ int classify(int x, int y, int* out_index, int* out_resize_flags) {
             return ZONE_DRAG;
         }
 
+        /* Top-left collapse button and top-right settings menu button. */
+        if (y - t < g_title_h) {
+            if (x - l < g_title_btn_w) {
+                if (out_index) *out_index = i;
+                return ZONE_COLLAPSE;
+            }
+            if (r - x < g_title_btn_w) {
+                if (out_index) *out_index = i;
+                return ZONE_MENU;
+            }
+        }
+
+        if (g.collapsed) {
+            if (out_index) *out_index = i;
+            return ZONE_DRAG;
+        }
+
         int flags = 0;
         if (x - l <= g_edge) flags |= 1;
         if (r - x <= g_edge) flags |= 2;
@@ -834,18 +876,65 @@ bool point_to_client(POINT screen_pt, int* cx, int* cy) {
 
 void show_grid_menu(int index, int item, POINT cursor) {
     const bool en = g_lang == 1;
+    static const wchar_t* kThemeZh[6] = {L"海蓝", L"暗夜", L"薄荷", L"樱花", L"琥珀", L"毛玻璃"};
+    static const wchar_t* kThemeEn[6] = {L"Ocean",  L"Midnight", L"Mint",
+                                         L"Sakura", L"Amber",    L"Glass"};
+    static const int kOpacitySteps[11] = {100, 90, 80, 70, 60, 50, 40, 30, 20, 10, 0};
+
     HMENU menu = CreatePopupMenu();
+
+    /* Appearance: direct theme color + opacity selection */
+    HMENU color_menu = CreatePopupMenu();
+    for (int i = 0; i < 6; ++i) {
+        UINT flags = MF_STRING | (i == g_theme_index ? MF_CHECKED : 0);
+        AppendMenuW(color_menu, flags, static_cast<UINT>(100 + i),
+                    en ? kThemeEn[i] : kThemeZh[i]);
+    }
+    HMENU alpha_menu = CreatePopupMenu();
+    for (int i = 0; i < 11; ++i) {
+        wchar_t label[16] = {0};
+        swprintf_s(label, L"%d%%", kOpacitySteps[i]);
+        UINT flags = MF_STRING | (kOpacitySteps[i] == g_opacity ? MF_CHECKED : 0);
+        AppendMenuW(alpha_menu, flags, static_cast<UINT>(200 + i), label);
+    }
+    HMENU appearance = CreatePopupMenu();
+    AppendMenuW(appearance, MF_POPUP, reinterpret_cast<UINT_PTR>(color_menu),
+                en ? L"Theme color" : L"主题颜色");
+    AppendMenuW(appearance, MF_POPUP, reinterpret_cast<UINT_PTR>(alpha_menu),
+                en ? L"Opacity" : L"透明度");
+
+    HMENU sort_menu = CreatePopupMenu();
+    AppendMenuW(sort_menu, MF_STRING, 31, en ? L"By name" : L"按名称");
+    AppendMenuW(sort_menu, MF_STRING, 32, en ? L"By type" : L"按类型");
+    AppendMenuW(sort_menu, MF_STRING, 33, en ? L"By modified time" : L"按修改时间");
+
     AppendMenuW(menu, MF_STRING, 1, en ? L"New grid" : L"新建格子");
+    AppendMenuW(menu, MF_STRING, 5, en ? L"New note" : L"新建便签");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(appearance),
+                en ? L"Appearance" : L"外观");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sort_menu),
+                en ? L"Align & sort" : L"对齐排序");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     if (item >= 0) AppendMenuW(menu, MF_STRING, 2, en ? L"Remove from grid" : L"从格子移除");
     AppendMenuW(menu, MF_STRING, 3, en ? L"Open settings" : L"打开设置");
+    AppendMenuW(menu, MF_STRING, 6, en ? L"Collapse / expand" : L"折叠 / 展开");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 4, en ? L"Hide this grid" : L"隐藏此格子");
+    AppendMenuW(menu, MF_STRING, 4, en ? L"Delete this grid" : L"删除此格子");
+
     SetForegroundWindow(g_grid_hwnd);
     int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, cursor.x,
                              cursor.y, 0, g_grid_hwnd, nullptr);
     PostMessageW(g_grid_hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
     if (cmd <= 0 || !g_event_cb) return;
+    if (cmd >= 100 && cmd < 106) {
+        g_event_cb(15, cmd - 100, 0, 0, 0, 0);
+        return;
+    }
+    if (cmd >= 200 && cmd < 211) {
+        g_event_cb(16, kOpacitySteps[cmd - 200], 0, 0, 0, 0);
+        return;
+    }
     switch (cmd) {
         case 1:
             g_event_cb(12, 0, 0, 0, 0, 0);
@@ -856,8 +945,28 @@ void show_grid_menu(int index, int item, POINT cursor) {
         case 3:
             g_event_cb(11, 0, 0, 0, 0, 0);
             break;
-        case 4:
-            g_event_cb(2, index, 0, 0, 0, 0);
+        case 4: {
+            const wchar_t* text = en ? L"Delete this grid?\nFiles inside will be moved back to the desktop."
+                                     : L"确定删除此格子吗？\n格子内的文件会移回桌面。";
+            if (MessageBoxW(nullptr, text, L"YuDesktop", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                g_event_cb(17, index, 0, 0, 0, 0);
+            }
+            break;
+        }
+        case 5:
+            g_event_cb(13, 0, 0, 0, 0, 0);
+            break;
+        case 6:
+            g_event_cb(3, index, 0, 0, 0, 0);
+            break;
+        case 31:
+            g_event_cb(14, index, 0, 0, 0, 0);
+            break;
+        case 32:
+            g_event_cb(14, index, 1, 0, 0, 0);
+            break;
+        case 33:
+            g_event_cb(14, index, 2, 0, 0, 0);
             break;
         default:
             break;
@@ -900,17 +1009,36 @@ void dock_tick() {
             g.slide_target = 0.0;
             continue;
         }
-        int l, t, r, b;
-        display_rect(g, &l, &t, &r, &b);
-        const bool over = (cx >= l && cx < r && cy >= t && cy < b);
-        if (over) {
+        if (g.collapsed) {
             g.leave_tick = 0;
             g.slide_target = 0.0;
-        } else if (g.slide_target == 0.0) {
-            if (g.leave_tick == 0) {
-                g.leave_tick = now;
-            } else if (now - g.leave_tick >= static_cast<DWORD>(g_dock_delay_ms)) {
-                g.slide_target = 1.0;
+        } else {
+            int l, t, r, b;
+            display_rect(g, &l, &t, &r, &b);
+            /* While hidden, accept the pointer in a slightly wider edge band
+             * so moving the mouse to the screen edge expands the grid easily. */
+            if (g.slide > 0.5) {
+                const int band = std::max(g_handle_w, g_handle_h) + g_edge * 2;
+                if (g.dock == 1) {
+                    r = std::max(r, l + band);
+                } else if (g.dock == 2) {
+                    l = std::min(l, r - band);
+                } else if (g.dock == 3) {
+                    b = std::max(b, t + band);
+                } else if (g.dock == 4) {
+                    t = std::min(t, b - band);
+                }
+            }
+            const bool over = (cx >= l && cx < r && cy >= t && cy < b);
+            if (over) {
+                g.leave_tick = 0;
+                g.slide_target = 0.0;
+            } else if (g.slide_target == 0.0) {
+                if (g.leave_tick == 0) {
+                    g.leave_tick = now;
+                } else if (now - g.leave_tick >= static_cast<DWORD>(g_dock_delay_ms)) {
+                    g.slide_target = 1.0;
+                }
             }
         }
         if (g.slide != g.slide_target) {
@@ -991,6 +1119,8 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                     }
                 } else if (zone == ZONE_DRAG) {
                     cursor_id = MAKEINTRESOURCEW(32646); /* IDC_SIZEALL */
+                } else if (zone == ZONE_COLLAPSE || zone == ZONE_MENU) {
+                    cursor_id = MAKEINTRESOURCEW(32649); /* IDC_HAND */
                 } else if (zone == ZONE_INTERIOR && item_at(idx, cx, cy) >= 0) {
                     cursor_id = MAKEINTRESOURCEW(32649); /* IDC_HAND */
                 }
@@ -1003,6 +1133,19 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
             int idx = -1, flags = 0;
             int zone = classify(pt.x, pt.y, &idx, &flags);
+            if (zone == ZONE_COLLAPSE) {
+                if (g_event_cb && idx >= 0) g_event_cb(3, idx, 0, 0, 0, 0);
+                return 0;
+            }
+            if (zone == ZONE_MENU) {
+                if (idx >= 0) {
+                    int item = item_at(idx, pt.x, pt.y);
+                    POINT cur;
+                    GetCursorPos(&cur);
+                    show_grid_menu(idx, item, cur);
+                }
+                return 0;
+            }
             if (zone == ZONE_DRAG || zone == ZONE_RESIZE) {
                 g_drag_idx = idx;
                 g_drag_mode = zone;
@@ -1150,7 +1293,8 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             DragQueryPoint(drop, &pt);
             int idx = grid_index_at(pt.x, pt.y);
             if (idx >= 0 && idx < static_cast<int>(g_grids.size()) &&
-                g_grids[static_cast<size_t>(idx)].slide <= 0.05 && g_drop_cb) {
+                g_grids[static_cast<size_t>(idx)].slide <= 0.05 &&
+                !g_grids[static_cast<size_t>(idx)].collapsed && g_drop_cb) {
                 const UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
                 for (UINT i = 0; i < n; ++i) {
                     wchar_t path[2048] = {0};
@@ -1225,6 +1369,7 @@ int yd_grid_window_create(void) {
         g_item_gap = sc(4);
         g_label_h = sc(17);
         g_corner_pad = sc(6);
+        g_title_btn_w = sc(26);
     }
     g_title_font = CreateFontW(g_font_h, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
@@ -1232,6 +1377,9 @@ int yd_grid_window_create(void) {
     g_item_font = CreateFontW(g_item_font_h, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                               CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei");
+    g_symbol_font = CreateFontW(g_font_h - 1, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI Symbol");
 
     BITMAPINFO bmi = {};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -1290,6 +1438,10 @@ void yd_grid_window_destroy(void) {
         DeleteObject(g_item_font);
         g_item_font = nullptr;
     }
+    if (g_symbol_font) {
+        DeleteObject(g_symbol_font);
+        g_symbol_font = nullptr;
+    }
     g_canvas_old = nullptr;
     g_bits = nullptr;
     g_icons.clear();
@@ -1309,6 +1461,7 @@ int yd_grid_window_set_rects(const YD_GRID_RECT* rects, int count) {
             g.top = rects[i].top - g_origin_y;
             g.right = rects[i].right - g_origin_x;
             g.bottom = rects[i].bottom - g_origin_y;
+            g.collapsed = rects[i].collapsed != 0;
             std::strncpy(g.title, rects[i].title, sizeof(g.title) - 1);
 
             /* Carry over docking state for the same grid title as long as the
@@ -1320,12 +1473,19 @@ int yd_grid_window_set_rects(const YD_GRID_RECT* rects, int count) {
                     break;
                 }
             }
+            bool restored = false;
             if (prev && prev->dock != 0 && is_docked_at_edge(g, prev->dock)) {
                 g.dock = prev->dock;
                 g.slide = prev->slide;
                 g.slide_target = prev->slide_target;
                 g.leave_tick = prev->leave_tick;
-            } else {
+                restored = true;
+            }
+            if (g.collapsed) {
+                g.slide = 0.0;
+                g.slide_target = 0.0;
+                if (!restored) g.dock = 0;
+            } else if (!restored) {
                 /* A rect that already sits flush against a monitor edge (e.g.
                  * restored after restart) is treated as docked + collapsed. */
                 const int dock = detect_edge_dock(g);
@@ -1366,6 +1526,12 @@ int yd_grid_window_set_theme(const YD_GRID_THEME* theme) {
     if (!theme) return 0;
     g_theme = *theme;
     if (g_grid_hwnd) render();
+    return 1;
+}
+
+int yd_grid_window_set_appearance(int theme_index, int opacity) {
+    g_theme_index = std::clamp(theme_index, 0, 5);
+    g_opacity = std::clamp(opacity, 0, 100);
     return 1;
 }
 

@@ -2,11 +2,12 @@
  * YuDesktop settings window + system tray icon.
  * Plain Win32 controls (no WebView) so the portable exe stays tiny.
  *
- * The window is the app's only UI and contains exactly three things:
- *   - language switch
- *   - grid theme picker
- *   - grid management (new / rename / delete / show-hide grid, add / remove
- *     files and shortcuts)
+ * Left/right layout:
+ *   left  : section navigation (Grid settings / Language)
+ *   right : the selected section's controls
+ *
+ * The window only contains language, theme and grid opacity. Grid creation,
+ * deletion, sorting and notes live in the desktop grid's top-right menu.
  * Minimizing or closing the window hides it to the notification area.
  */
 
@@ -16,11 +17,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <commdlg.h>
+#include <commctrl.h>
 #include <shellapi.h>
 
 #include <string>
-#include <vector>
 
 namespace {
 
@@ -28,140 +28,107 @@ const wchar_t kClassName[] = L"YuDesktopSettings";
 const UINT kTrayMsg = WM_APP + 21;
 const UINT kTrayId = 1;
 
-const int kClientW = 760;
-const int kClientH = 566;
+const int kClientW = 640;
+const int kClientH = 442;
 
 enum ControlId {
-    IDC_COMBO_LANG = 101,
+    IDC_NAV_LIST = 101,
     IDC_COMBO_THEME = 102,
-    IDC_GRID_LIST = 103,
-    IDC_EDIT_TITLE = 104,
-    IDC_ITEM_LIST = 105,
-    IDC_BTN_NEW = 201,
-    IDC_BTN_RENAME = 202,
-    IDC_BTN_DELETE = 203,
-    IDC_BTN_TOGGLE = 204,
-    IDC_BTN_ADD = 205,
-    IDC_BTN_REMOVE = 206,
-    IDC_BTN_HIDE = 207,
-    IDC_BTN_QUIT = 208,
+    IDC_COMBO_LANG = 103,
+    IDC_SLIDER_OPACITY = 104,
+    IDC_CHK_AUTOSTART = 105,
+    IDC_BTN_HIDE = 201,
+    IDC_BTN_QUIT = 202,
     IDC_STATUS = 301,
 };
 
-/* Logic language index: 0 = Simplified Chinese, 1 = English. */
+/* Language index 0 = Simplified Chinese, 1 = English. */
 struct UiStrings {
     const wchar_t* title;
-    const wchar_t* lbl_lang;
+    const wchar_t* nav_grid;
+    const wchar_t* nav_lang;
+    const wchar_t* nav_start;
+    const wchar_t* sec_grid;
+    const wchar_t* sec_lang;
+    const wchar_t* sec_start;
     const wchar_t* lbl_theme;
-    const wchar_t* grid_mgmt;
-    const wchar_t* lbl_grids;
-    const wchar_t* lbl_items;
-    const wchar_t* btn_new;
-    const wchar_t* btn_rename;
-    const wchar_t* btn_delete;
-    const wchar_t* btn_toggle;
-    const wchar_t* btn_add;
-    const wchar_t* btn_remove;
+    const wchar_t* lbl_opacity;
+    const wchar_t* lbl_lang;
+    const wchar_t* chk_autostart;
     const wchar_t* btn_hide;
     const wchar_t* btn_quit;
-    const wchar_t* hint;
     const wchar_t* tray_tip;
     const wchar_t* tray_open;
     const wchar_t* tray_toggle;
     const wchar_t* tray_quit;
-    const wchar_t* filter;
-    const wchar_t* need_grid;
-    const wchar_t* empty_title;
-    const wchar_t* confirm_delete;
-    const wchar_t* delete_caption;
-    const wchar_t* need_item;
 };
 
 const UiStrings kUi[2] = {
     {
         L"YuDesktop 设置",
+        L"格子设置",
         L"语言",
-        L"格子主题",
-        L"格子管理",
-        L"格子列表",
-        L"所选格子的项目",
-        L"新建格子",
-        L"重命名",
-        L"删除格子",
-        L"显示 / 隐藏",
-        L"添加文件 / 快捷方式...",
-        L"移除所选项目",
+        L"启动",
+        L"格子设置",
+        L"语言",
+        L"启动",
+        L"主题",
+        L"格子透明度",
+        L"界面语言",
+        L"开机自启动（登录 Windows 后自动运行）",
         L"隐藏到托盘",
         L"退出程序",
-        L"提示：选中左侧格子后添加文件；也可以直接把文件或快捷方式拖到桌面格子里。桌面格子拖动标题栏移动、拖动边缘缩放。",
         L"YuDesktop 桌面格子",
         L"打开设置",
         L"显示 / 隐藏格子",
         L"退出",
-        L"快捷方式与程序 (*.lnk;*.exe;*.url)\0*.lnk;*.exe;*.url\0所有文件 (*.*)\0*.*\0\0",
-        L"请先选择一个格子",
-        L"标题不能为空",
-        L"确定删除格子「%s」吗？格子内的项目引用会被移除，但不会删除磁盘上的文件。",
-        L"删除格子",
-        L"请先选择要移除的项目",
     },
     {
         L"YuDesktop Settings",
+        L"Grid settings",
         L"Language",
-        L"Grid theme",
-        L"Grid management",
-        L"Grids",
-        L"Items in selected grid",
-        L"New grid",
-        L"Rename",
-        L"Delete grid",
-        L"Show / Hide",
-        L"Add files / shortcuts...",
-        L"Remove selected",
+        L"Startup",
+        L"Grid settings",
+        L"Language",
+        L"Startup",
+        L"Theme",
+        L"Grid opacity",
+        L"UI language",
+        L"Run at Windows startup",
         L"Hide to tray",
         L"Quit",
-        L"Tip: select a grid on the left to add files; you can also drag files or shortcuts directly onto a desktop grid. Drag the grid title to move it, drag its edges to resize.",
         L"YuDesktop Grids",
         L"Open settings",
         L"Show / Hide grids",
         L"Quit",
-        L"Shortcuts & Programs (*.lnk;*.exe;*.url)\0*.lnk;*.exe;*.url\0All files (*.*)\0*.*\0\0",
-        L"Select a grid first",
-        L"Title cannot be empty",
-        L"Delete grid \"%s\"? Item references will be removed; files on disk are not deleted.",
-        L"Delete grid",
-        L"Select an item to remove first",
     },
 };
 
 HWND g_hwnd = nullptr;
-HWND g_lbl_lang = nullptr;
+HWND g_nav = nullptr;
+HWND g_lbl_sec_grid = nullptr;
 HWND g_lbl_theme = nullptr;
-HWND g_lbl_grids = nullptr;
-HWND g_lbl_items = nullptr;
-HWND g_lbl_hint = nullptr;
-HWND g_combo_lang = nullptr;
 HWND g_combo_theme = nullptr;
-HWND g_grid_list = nullptr;
-HWND g_item_list = nullptr;
-HWND g_edit_title = nullptr;
-HWND g_btn_new = nullptr;
-HWND g_btn_rename = nullptr;
-HWND g_btn_delete = nullptr;
-HWND g_btn_toggle = nullptr;
-HWND g_btn_add = nullptr;
-HWND g_btn_remove = nullptr;
+HWND g_lbl_opacity = nullptr;
+HWND g_slider_opacity = nullptr;
+HWND g_opacity_val = nullptr;
+HWND g_lbl_sec_lang = nullptr;
+HWND g_lbl_lang = nullptr;
+HWND g_combo_lang = nullptr;
+HWND g_lbl_sec_start = nullptr;
+HWND g_chk_autostart = nullptr;
+HWND g_status = nullptr;
+HWND g_lbl_version = nullptr;
 HWND g_btn_hide = nullptr;
 HWND g_btn_quit = nullptr;
-HWND g_status = nullptr;
 HFONT g_font = nullptr;
 HINSTANCE g_inst = nullptr;
 YD_SETTINGS_CALLBACK g_cb = nullptr;
 bool g_updating = false;
 bool g_tray_added = false;
 int g_lang = 0;
+int g_section = 0;
 float g_scale = 1.0f;
-std::vector<std::string> g_item_paths;
 
 const UiStrings& ui() {
     return kUi[g_lang == 1 ? 1 : 0];
@@ -179,25 +146,6 @@ std::wstring to_wide(const char* utf8) {
     std::wstring w(static_cast<size_t>(n - 1), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, utf8, -1, w.data(), n);
     return w;
-}
-
-std::string to_utf8(const wchar_t* w) {
-    if (!w || !*w) return std::string();
-    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
-    if (n <= 0) return std::string();
-    std::string s(static_cast<size_t>(n - 1), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
-    return s;
-}
-
-void add_item(HWND list, const std::wstring& text) {
-    if (!list) return;
-    SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
-}
-
-int selected_index(HWND list) {
-    if (!list) return -1;
-    return static_cast<int>(SendMessageW(list, LB_GETCURSEL, 0, 0));
 }
 
 void set_status_text(const std::wstring& text) {
@@ -220,25 +168,60 @@ HWND make_control(int id, const wchar_t* cls, const wchar_t* text, DWORD style, 
     return child;
 }
 
+void show_if(HWND h, bool show) {
+    if (h) ShowWindow(h, show ? SW_SHOW : SW_HIDE);
+}
+
+void show_section() {
+    const bool grid = g_section == 0;
+    const bool lang = g_section == 1;
+    const bool startup = g_section == 2;
+    show_if(g_lbl_sec_grid, grid);
+    show_if(g_lbl_theme, grid);
+    show_if(g_combo_theme, grid);
+    show_if(g_lbl_opacity, grid);
+    show_if(g_slider_opacity, grid);
+    show_if(g_opacity_val, grid);
+    show_if(g_lbl_sec_lang, lang);
+    show_if(g_lbl_lang, lang);
+    show_if(g_combo_lang, lang);
+    show_if(g_lbl_sec_start, startup);
+    show_if(g_chk_autostart, startup);
+}
+
+void update_opacity_label(int percent) {
+    if (!g_opacity_val) return;
+    wchar_t buf[32] = {0};
+    swprintf_s(buf, L"%d%%", percent);
+    SetWindowTextW(g_opacity_val, buf);
+}
+
+void refresh_nav_items() {
+    if (!g_nav) return;
+    const UiStrings& u = ui();
+    SendMessageW(g_nav, LB_RESETCONTENT, 0, 0);
+    SendMessageW(g_nav, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(u.nav_grid));
+    SendMessageW(g_nav, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(u.nav_lang));
+    SendMessageW(g_nav, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(u.nav_start));
+    SendMessageW(g_nav, LB_SETCURSEL, static_cast<WPARAM>(g_section), 0);
+}
+
 void apply_ui_language() {
     const UiStrings& u = ui();
     if (g_hwnd) SetWindowTextW(g_hwnd, u.title);
-    if (g_lbl_lang) SetWindowTextW(g_lbl_lang, u.lbl_lang);
+    if (g_lbl_sec_grid) SetWindowTextW(g_lbl_sec_grid, u.sec_grid);
     if (g_lbl_theme) SetWindowTextW(g_lbl_theme, u.lbl_theme);
-    if (g_lbl_grids) SetWindowTextW(g_lbl_grids, u.lbl_grids);
-    if (g_lbl_items) SetWindowTextW(g_lbl_items, u.lbl_items);
-    if (g_lbl_hint) SetWindowTextW(g_lbl_hint, u.hint);
-    if (g_btn_new) SetWindowTextW(g_btn_new, u.btn_new);
-    if (g_btn_rename) SetWindowTextW(g_btn_rename, u.btn_rename);
-    if (g_btn_delete) SetWindowTextW(g_btn_delete, u.btn_delete);
-    if (g_btn_toggle) SetWindowTextW(g_btn_toggle, u.btn_toggle);
-    if (g_btn_add) SetWindowTextW(g_btn_add, u.btn_add);
-    if (g_btn_remove) SetWindowTextW(g_btn_remove, u.btn_remove);
+    if (g_lbl_opacity) SetWindowTextW(g_lbl_opacity, u.lbl_opacity);
+    if (g_lbl_sec_lang) SetWindowTextW(g_lbl_sec_lang, u.sec_lang);
+    if (g_lbl_lang) SetWindowTextW(g_lbl_lang, u.lbl_lang);
+    if (g_lbl_sec_start) SetWindowTextW(g_lbl_sec_start, u.sec_start);
+    if (g_chk_autostart) SetWindowTextW(g_chk_autostart, u.chk_autostart);
     if (g_btn_hide) SetWindowTextW(g_btn_hide, u.btn_hide);
     if (g_btn_quit) SetWindowTextW(g_btn_quit, u.btn_quit);
     if (g_combo_lang) {
         SendMessageW(g_combo_lang, CB_SETCURSEL, static_cast<WPARAM>(g_lang), 0);
     }
+    refresh_nav_items();
     if (g_tray_added && g_hwnd) {
         NOTIFYICONDATAW nid = {};
         nid.cbSize = sizeof(nid);
@@ -247,40 +230,6 @@ void apply_ui_language() {
         nid.uFlags = NIF_TIP;
         wcscpy_s(nid.szTip, u.tray_tip);
         Shell_NotifyIconW(NIM_MODIFY, &nid);
-    }
-}
-
-void add_selected_item() {
-    int grid = selected_index(g_grid_list);
-    if (grid < 0) {
-        set_status_text(ui().need_grid);
-        return;
-    }
-    wchar_t buf[32768] = {0};
-    OPENFILENAMEW ofn = {};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = g_hwnd;
-    ofn.lpstrFilter = ui().filter;
-    ofn.lpstrFile = buf;
-    ofn.nMaxFile = static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]));
-    ofn.lpstrTitle = ui().btn_add;
-    ofn.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY |
-                OFN_NOCHANGEDIR;
-    if (!GetOpenFileNameW(&ofn)) return;
-
-    size_t len = wcslen(buf);
-    if (buf[len + 1] == L'\0') {
-        std::string path = to_utf8(buf);
-        fire_callback(6, grid, path);
-        return;
-    }
-    std::wstring dir(buf, len);
-    const wchar_t* p = buf + len + 1;
-    while (*p) {
-        std::wstring full = dir + L"\\" + p;
-        std::string path = to_utf8(full.c_str());
-        fire_callback(6, grid, path);
-        p += wcslen(p) + 1;
     }
 }
 
@@ -315,6 +264,14 @@ void show_tray_menu(HWND hwnd) {
     }
 }
 
+HICON app_icon() {
+    HINSTANCE inst = g_inst ? g_inst : GetModuleHandleW(nullptr);
+    HICON icon = static_cast<HICON>(
+        LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED));
+    if (!icon) icon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+    return icon;
+}
+
 void tray_add(HWND hwnd) {
     if (g_tray_added) return;
     NOTIFYICONDATAW nid = {};
@@ -323,7 +280,7 @@ void tray_add(HWND hwnd) {
     nid.uID = kTrayId;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = kTrayMsg;
-    nid.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+    nid.hIcon = app_icon();
     wcscpy_s(nid.szTip, ui().tray_tip);
     if (Shell_NotifyIconW(NIM_ADD, &nid)) g_tray_added = true;
 }
@@ -340,57 +297,59 @@ void tray_remove(HWND hwnd) {
 
 void create_controls(HWND hwnd) {
     const UiStrings& u = ui();
+    const int x0 = 196;
+    const int fw = 220;
 
-    // Language + theme section
-    g_lbl_lang = make_control(0, L"STATIC", u.lbl_lang, SS_LEFT, S(16), S(18), S(90), S(20));
+    // Left navigation
+    DWORD list_style = WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_HASSTRINGS;
+    g_nav = make_control(IDC_NAV_LIST, L"LISTBOX", L"", list_style, S(16), S(16), S(160), S(326));
+
+    // Right section 1: grid settings (theme + opacity)
+    g_lbl_sec_grid =
+        make_control(0, L"STATIC", u.sec_grid, SS_LEFT, S(x0), S(16), S(300), S(24));
+    g_lbl_theme = make_control(0, L"STATIC", u.lbl_theme, SS_LEFT, S(x0), S(60), S(100), S(20));
+    g_combo_theme = make_control(IDC_COMBO_THEME, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL,
+                                 S(x0 + 104), S(56), S(fw), S(160));
+    g_lbl_opacity =
+        make_control(0, L"STATIC", u.lbl_opacity, SS_LEFT, S(x0), S(112), S(100), S(20));
+    g_slider_opacity = make_control(IDC_SLIDER_OPACITY, TRACKBAR_CLASSW, L"",
+                                    TBS_HORZ | TBS_AUTOTICKS, S(x0 + 104), S(104), S(fw), S(32));
+    if (g_slider_opacity) {
+        SendMessageW(g_slider_opacity, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+        SendMessageW(g_slider_opacity, TBM_SETTICFREQ, 10, 0);
+        SendMessageW(g_slider_opacity, TBM_SETPOS, TRUE, 100);
+    }
+    g_opacity_val =
+        make_control(0, L"STATIC", L"100%", SS_RIGHT, S(x0 + 332), S(112), S(60), S(20));
+
+    // Right section 2: language
+    g_lbl_sec_lang =
+        make_control(0, L"STATIC", u.sec_lang, SS_LEFT, S(x0), S(16), S(300), S(24));
+    g_lbl_lang = make_control(0, L"STATIC", u.lbl_lang, SS_LEFT, S(x0), S(60), S(100), S(20));
     g_combo_lang = make_control(IDC_COMBO_LANG, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL,
-                                S(110), S(14), S(180), S(140));
+                                S(x0 + 104), S(56), S(fw), S(140));
     SendMessageW(g_combo_lang, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"简体中文"));
     SendMessageW(g_combo_lang, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"English"));
     SendMessageW(g_combo_lang, CB_SETCURSEL, 0, 0);
 
-    g_lbl_theme = make_control(0, L"STATIC", u.lbl_theme, SS_LEFT, S(16), S(54), S(90), S(20));
-    g_combo_theme = make_control(IDC_COMBO_THEME, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL,
-                                 S(110), S(50), S(180), S(160));
+    // Right section 3: startup
+    g_lbl_sec_start =
+        make_control(0, L"STATIC", u.sec_start, SS_LEFT, S(x0), S(16), S(300), S(24));
+    g_chk_autostart = make_control(IDC_CHK_AUTOSTART, L"BUTTON", u.chk_autostart,
+                                   BS_AUTOCHECKBOX | WS_TABSTOP, S(x0), S(60), S(380), S(24));
 
-    // Grid management section
-    make_control(0, L"STATIC", u.grid_mgmt, SS_LEFT, S(16), S(90), S(400), S(22));
-    g_lbl_grids = make_control(0, L"STATIC", u.lbl_grids, SS_LEFT, S(16), S(118), S(220), S(18));
-    g_lbl_items = make_control(0, L"STATIC", u.lbl_items, SS_LEFT, S(252), S(118), S(492), S(18));
-
-    DWORD list_style = WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_HASSTRINGS;
-    g_grid_list = make_control(IDC_GRID_LIST, L"LISTBOX", L"", list_style, S(16), S(140), S(220),
-                               S(238));
-    g_item_list = make_control(IDC_ITEM_LIST, L"LISTBOX", L"", list_style, S(252), S(140), S(492),
-                               S(238));
-
-    g_edit_title = make_control(IDC_EDIT_TITLE, L"EDIT", L"", ES_AUTOHSCROLL | WS_BORDER, S(16),
-                                S(390), S(220), S(24));
-
-    g_btn_new = make_control(IDC_BTN_NEW, L"BUTTON", u.btn_new, BS_PUSHBUTTON, S(16), S(422), S(104),
-                             S(28));
-    g_btn_rename = make_control(IDC_BTN_RENAME, L"BUTTON", u.btn_rename, BS_PUSHBUTTON, S(126),
-                                S(422), S(110), S(28));
-    g_btn_delete = make_control(IDC_BTN_DELETE, L"BUTTON", u.btn_delete, BS_PUSHBUTTON, S(16),
-                                S(456), S(104), S(28));
-    g_btn_toggle = make_control(IDC_BTN_TOGGLE, L"BUTTON", u.btn_toggle, BS_PUSHBUTTON, S(126),
-                                S(456), S(110), S(28));
-
-    g_btn_add = make_control(IDC_BTN_ADD, L"BUTTON", u.btn_add, BS_PUSHBUTTON, S(252), S(422),
-                             S(230), S(30));
-    g_btn_remove = make_control(IDC_BTN_REMOVE, L"BUTTON", u.btn_remove, BS_PUSHBUTTON, S(492),
-                                S(422), S(150), S(30));
-
-    g_lbl_hint = make_control(0, L"STATIC", u.hint, SS_LEFT, S(252), S(458), S(492), S(42));
-
-    g_status = make_control(IDC_STATUS, L"STATIC", L"", SS_LEFT, S(16), S(492), S(728), S(22));
-
-    g_btn_hide = make_control(IDC_BTN_HIDE, L"BUTTON", u.btn_hide, BS_PUSHBUTTON, S(516), S(522),
+    // Status + version + bottom actions
+    g_status = make_control(IDC_STATUS, L"STATIC", L"", SS_LEFT, S(16), S(362), S(608), S(22));
+    g_lbl_version =
+        make_control(0, L"STATIC", L"", SS_LEFT, S(16), S(402), S(320), S(20));
+    g_btn_hide = make_control(IDC_BTN_HIDE, L"BUTTON", u.btn_hide, BS_PUSHBUTTON, S(388), S(398),
+                              S(116), S(30));
+    g_btn_quit = make_control(IDC_BTN_QUIT, L"BUTTON", u.btn_quit, BS_PUSHBUTTON, S(512), S(398),
                               S(112), S(30));
-    g_btn_quit = make_control(IDC_BTN_QUIT, L"BUTTON", u.btn_quit, BS_PUSHBUTTON, S(636), S(522),
-                              S(108), S(30));
     (void)hwnd;
+    show_section();
     apply_ui_language();
+    update_opacity_label(100);
 }
 
 LRESULT CALLBACK settings_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -403,8 +362,17 @@ LRESULT CALLBACK settings_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         case WM_COMMAND: {
             int id = LOWORD(wparam);
             int code = HIWORD(wparam);
-            int grid = selected_index(g_grid_list);
             switch (id) {
+                case IDC_NAV_LIST:
+                    if (code == LBN_SELCHANGE && !g_updating) {
+                        int sel =
+                            static_cast<int>(SendMessageW(g_nav, LB_GETCURSEL, 0, 0));
+                        if (sel >= 0 && sel != g_section) {
+                            g_section = sel;
+                            show_section();
+                        }
+                    }
+                    break;
                 case IDC_COMBO_LANG:
                     if (code == CBN_SELCHANGE && !g_updating) {
                         int sel = static_cast<int>(
@@ -419,74 +387,31 @@ LRESULT CALLBACK settings_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                         if (sel >= 0) fire_callback(8, sel, "");
                     }
                     break;
-                case IDC_GRID_LIST:
-                    if (code == LBN_SELCHANGE && !g_updating && grid >= 0) {
-                        fire_callback(1, grid, "");
-                    }
-                    break;
-                case IDC_BTN_NEW:
-                    fire_callback(2, 0, "");
-                    break;
-                case IDC_BTN_RENAME: {
-                    if (grid < 0) {
-                        set_status_text(ui().need_grid);
-                        break;
-                    }
-                    wchar_t buf[256] = {0};
-                    GetWindowTextW(g_edit_title, buf, 256);
-                    std::string title = to_utf8(buf);
-                    if (title.empty()) {
-                        set_status_text(ui().empty_title);
-                        break;
-                    }
-                    fire_callback(3, grid, title);
-                    break;
-                }
-                case IDC_BTN_DELETE: {
-                    if (grid < 0) {
-                        set_status_text(ui().need_grid);
-                        break;
-                    }
-                    wchar_t edit[256] = {0};
-                    GetWindowTextW(g_edit_title, edit, 256);
-                    wchar_t text[1024] = {0};
-                    swprintf_s(text, ui().confirm_delete, edit);
-                    if (MessageBoxW(hwnd, text, ui().delete_caption,
-                                    MB_YESNO | MB_ICONQUESTION) == IDYES) {
-                        fire_callback(4, grid, "");
-                    }
-                    break;
-                }
-                case IDC_BTN_TOGGLE:
-                    if (grid >= 0) {
-                        fire_callback(5, grid, "");
-                    } else {
-                        set_status_text(ui().need_grid);
-                    }
-                    break;
-                case IDC_BTN_ADD:
-                    add_selected_item();
-                    break;
-                case IDC_BTN_REMOVE: {
-                    int item = selected_index(g_item_list);
-                    if (grid < 0) {
-                        set_status_text(ui().need_grid);
-                    } else if (item < 0 ||
-                               static_cast<size_t>(item) >= g_item_paths.size()) {
-                        set_status_text(ui().need_item);
-                    } else {
-                        fire_callback(7, grid, g_item_paths[static_cast<size_t>(item)]);
-                    }
-                    break;
-                }
                 case IDC_BTN_HIDE:
                     ShowWindow(hwnd, SW_HIDE);
+                    break;
+                case IDC_CHK_AUTOSTART:
+                    if (code == BN_CLICKED && !g_updating) {
+                        int checked =
+                            SendMessageW(g_chk_autostart, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0;
+                        fire_callback(13, checked, "");
+                    }
                     break;
                 case IDC_BTN_QUIT:
                     fire_callback(11, 0, "");
                     break;
                 default:
                     break;
+            }
+            return 0;
+        }
+        case WM_HSCROLL: {
+            if (reinterpret_cast<HWND>(lparam) == g_slider_opacity) {
+                int pos = static_cast<int>(SendMessageW(g_slider_opacity, TBM_GETPOS, 0, 0));
+                if (pos < 0) pos = 0;
+                if (pos > 100) pos = 100;
+                update_opacity_label(pos);
+                if (!g_updating) fire_callback(12, pos, "");
             }
             return 0;
         }
@@ -511,18 +436,20 @@ LRESULT CALLBACK settings_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             }
             break;
         case WM_CLOSE:
-            // 关闭按钮 = 最小化到托盘；真正退出走托盘/退出按钮。
+            // Close button hides to tray; quiting goes through the tray/Quit button.
             ShowWindow(hwnd, SW_HIDE);
             return 0;
         case WM_DESTROY:
             tray_remove(hwnd);
             g_hwnd = nullptr;
-            g_lbl_lang = g_lbl_theme = g_lbl_grids = g_lbl_items = g_lbl_hint = nullptr;
-            g_combo_lang = g_combo_theme = nullptr;
-            g_grid_list = g_item_list = g_edit_title = nullptr;
-            g_btn_new = g_btn_rename = g_btn_delete = g_btn_toggle = nullptr;
-            g_btn_add = g_btn_remove = g_btn_hide = g_btn_quit = nullptr;
+            g_nav = nullptr;
+            g_lbl_sec_grid = g_lbl_theme = g_combo_theme = nullptr;
+            g_lbl_opacity = g_slider_opacity = g_opacity_val = nullptr;
+            g_lbl_sec_lang = g_lbl_lang = g_combo_lang = nullptr;
+            g_lbl_sec_start = g_chk_autostart = nullptr;
             g_status = nullptr;
+            g_lbl_version = nullptr;
+            g_btn_hide = g_btn_quit = nullptr;
             return 0;
         default:
             break;
@@ -536,6 +463,11 @@ extern "C" {
 
 int yd_settings_create(void) {
     if (g_hwnd) return 1;
+
+    INITCOMMONCONTROLSEX icc = {};
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_BAR_CLASSES;
+    InitCommonControlsEx(&icc);
 
     g_inst = GetModuleHandleW(nullptr);
     {
@@ -555,7 +487,7 @@ int yd_settings_create(void) {
     wc.lpszClassName = kClassName;
     wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
     wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-    wc.hIcon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+    wc.hIcon = app_icon();
     RegisterClassW(&wc);
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
@@ -581,6 +513,11 @@ int yd_settings_create(void) {
     g_hwnd = CreateWindowExW(0, kClassName, ui().title, style, x, y, w, h, nullptr, nullptr, g_inst,
                              nullptr);
     if (!g_hwnd) return 0;
+    HICON icon = app_icon();
+    if (icon) {
+        SendMessageW(g_hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon));
+        SendMessageW(g_hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon));
+    }
     return 1;
 }
 
@@ -617,34 +554,12 @@ int yd_settings_set_callback(YD_SETTINGS_CALLBACK callback) {
 void yd_settings_begin_update(void) {
     g_updating = true;
     if (g_combo_theme) SendMessageW(g_combo_theme, CB_RESETCONTENT, 0, 0);
-    if (g_grid_list) SendMessageW(g_grid_list, LB_RESETCONTENT, 0, 0);
-    if (g_item_list) SendMessageW(g_item_list, LB_RESETCONTENT, 0, 0);
-    g_item_paths.clear();
 }
 
 void yd_settings_add_theme(const char* label) {
     if (!g_combo_theme) return;
     std::wstring text = to_wide(label);
     SendMessageW(g_combo_theme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
-}
-
-void yd_settings_add_grid(const char* label) {
-    add_item(g_grid_list, to_wide(label));
-}
-
-void yd_settings_add_item(const char* label, const char* path) {
-    g_item_paths.push_back(path ? path : "");
-    add_item(g_item_list, to_wide(label));
-}
-
-void yd_settings_select_grid(int index) {
-    if (!g_grid_list) return;
-    SendMessageW(g_grid_list, LB_SETCURSEL,
-                 static_cast<WPARAM>(static_cast<INT_PTR>(index < 0 ? -1 : index)), 0);
-}
-
-void yd_settings_set_title_text(const char* title) {
-    if (g_edit_title) SetWindowTextW(g_edit_title, to_wide(title).c_str());
 }
 
 void yd_settings_set_theme(int index) {
@@ -656,6 +571,23 @@ void yd_settings_set_theme(int index) {
 void yd_settings_set_language(int lang) {
     g_lang = lang == 1 ? 1 : 0;
     apply_ui_language();
+}
+
+void yd_settings_set_opacity(int percent) {
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    if (g_slider_opacity) SendMessageW(g_slider_opacity, TBM_SETPOS, TRUE, percent);
+    update_opacity_label(percent);
+}
+
+void yd_settings_set_autostart(int enabled) {
+    if (g_chk_autostart) {
+        SendMessageW(g_chk_autostart, BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
+}
+
+void yd_settings_set_version(const char* text) {
+    if (g_lbl_version) SetWindowTextW(g_lbl_version, to_wide(text).c_str());
 }
 
 void yd_settings_end_update(void) {

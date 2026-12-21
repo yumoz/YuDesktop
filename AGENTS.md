@@ -7,15 +7,16 @@ Windows desktop grid organizer as a **portable single exe**. Rust workspace + C+
 ## Architecture
 
 ```
-app/                        Rust main: Win32 message loop, settings/grid callbacks, grid store
-  src/store.rs              GridStore: grid & item CRUD, theme/language, grid.json persistence
-crates/yudesktop-core/      Pure Rust: Grid/GridItem/GridConfig model, theme presets (platform-independent)
+app/                        Rust main: Win32 message loop, settings/grid/note callbacks, grid store
+  src/store.rs              GridStore: grid/item/note CRUD, file move into grid folder, sort, persistence
+crates/yudesktop-core/      Pure Rust: Grid/GridItem/Note/GridConfig model, item sorting, theme presets
 crates/yudesktop-native/    Rust FFI wrapper around C++ static lib
 native/                     C++17 + Win32:
-  - grid_window.cpp           Transparent layered overlay: grid boxes + shell icons + labels,
-                              double-click launch, drag-drop files, drag/resize, edge docking
-  - settings_window.cpp       Win32 settings window (language / theme / grid management) + tray
-  - yudesktop_native.cpp      DPI awareness, single-instance guard, message loop
+  - grid_window.cpp           Transparent layered overlay: grid boxes, collapse/settings buttons,
+                              shell icons + labels, double-click launch, drag-drop, sort menu, docking
+  - note_window.cpp           Sticky note windows (multiline edit, drag title, close button)
+  - settings_window.cpp       Win32 settings window (language / theme / opacity / grid management) + tray
+  - yudesktop_native.cpp      DPI awareness, single-instance guard, message loop, desktop dir
 ```
 
 **Layering rules**
@@ -23,9 +24,12 @@ native/                     C++17 + Win32:
 - `yudesktop-core` MUST NOT depend on Windows APIs — keep it platform-independent so `cargo test` runs anywhere.
 - All Win32 calls live in `native/` (C++) exposed through a pure C ABI in `native/include/yudesktop_native.h`; Rust calls them via `extern "C"`.
 - `build.rs` compiles C++ into a **static lib** with the `cc` crate — no DLL distribution.
-- **Grids are self-contained containers**: they store absolute paths of app shortcuts, files and folders (`items: [{name, path}]`).
-- **Never move or delete user files.** Adding/removing a grid item only stores/removes a path reference; launching uses `ShellExecuteW`.
-- **Settings window scope is fixed**: 语言 (language), 主题 (theme), 格子管理 (grid management). Do NOT add one-click sort/restore/desktop icon sync/pet/context-menu injection features.
+- **Grids are self-contained containers**: `items: [{name, path}]` point at files.
+- **Adding/dropping an item MOVES the file** (not copy) into `<exe dir>/grids/<grid-id>/`; no per-item wrapper folder. Removing an item / deleting a grid moves stored files back to Desktop when possible. **Never delete user files.** Launching uses `ShellExecuteW`.
+- **Settings window scope**: left/right layout with left nav 格子设置 (theme + opacity), 语言 (language), 启动 (run at Windows startup); right side shows the selected section. No grid list / new / rename / item management in settings. Do NOT add one-click sort/restore/desktop icon sync/pet/context-menu injection features.
+- **Opacity semantics**: `opacity` scales only grid chrome alpha (fill, border, hover highlight, divider); title text, item labels and icons stay fully opaque. `theme::scale_alpha` does the linear 0-100% mapping.
+- **Autostart**: `yd_autostart_is_enabled` / `yd_autostart_set` use `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `YuDesktop` (quoted exe path); disabling deletes the value. This is the only registry write in the app.
+- **Tests must never touch the real Desktop**: `GridStore::restore_dir` is `None` by default and set to `native::desktop_dir()` only in `main`; tests inject a tempdir.
 
 ## Commands
 
@@ -47,25 +51,29 @@ RUSTFLAGS='-C target-feature=+crt-static' cargo build --release -p yudesktop-app
 
 > **C++ build caveat:** `cl.exe` not on PATH; `build.rs` adds Windows SDK include dirs and `/std:c++17` `/utf-8`. Keep C++ source ASCII-only for comments.
 
-## Grids & settings
+## Grids, notes & settings
 
-- Config path: **exe directory** `grid.json` — portable requirement, never `%APPDATA%`.
-- `GridConfig` (`core/src/grid.rs`): `grids: Vec<Grid>`, `theme: String` (theme id), `language: String` (`"zh"`/`"en"`), `visible: bool` (global overlay switch).
-- `Grid`: `id`, `title`, `left/top/right/bottom` (virtual-screen physical pixels), `visible`, `items: Vec<GridItem>`.
+- Config path: **exe directory** `grid.json`; stored files live in **exe directory `grids/<grid-id>/`** — portable requirement, never `%APPDATA%`.
+- `GridConfig` (`core/src/grid.rs`): `grids`, `notes`, `theme`, `language` (`"zh"`/`"en"`), `visible` (global overlay switch), `opacity` (0-100 fill opacity percent).
+- `Grid`: `id`, `title`, `left/top/right/bottom` (virtual-screen physical pixels), `visible`, `collapsed`, `items: Vec<GridItem>`.
 - `GridItem`: `name` (display label, `.lnk`/`.exe` stripped), `path` (absolute path; dedup case-insensitive per grid).
-- `GridConfig::create_grid` cascades new grids inside the primary screen; ids are `grid-N`.
-- Themes live in `core/src/theme.rs` (`THEMES`, `theme_by_id`): fill / border / title / text / hover RGBA. Rust maps the active theme to `YD_GRID_THEME` and calls `yd_grid_window_set_theme`.
-- Language (`zh` / `en`) affects settings window labels, tray menu, grid right-click menu and Rust status messages.
-- Settings callbacks (`SettingsEvent`, `SETTINGS_ACTION_*`): select/new/rename/delete/toggle grid, add/remove item, set theme, set language, toggle overlay, quit.
-- Grid overlay callbacks (`GridEvent`, `GRID_EVENT_*`): rect changed, hide grid, remove item, new grid, open settings. Dropped files arrive via `yd_grid_window_set_drop_callback`.
-- Overlay behaviors: title strip drags, edges/corners resize, items double-click launch, files drop onto grid to add, right-click menu (new grid / remove item / open settings / hide grid). Grids docked to a monitor edge collapse to a handle.
-- `app/src/store.rs` holds all grid/item CRUD and persistence; `main.rs` only wires callbacks to native.
+- `Note`: `id`, `left/top/right/bottom`, `text`. Rendered by `note_window.cpp`; Rust owns list and syncs via `yd_notes_sync`; native callbacks: rect changed / text changed (500ms debounce) / delete requested.
+- `ItemSortMode`: Name / Kind (extension then name) / Modified (newest first).
+- Themes live in `core/src/theme.rs` (`THEMES`, `theme_by_id`): fill / border / title / text / hover RGBA. Rust multiplies `fill.a` by `opacity` and passes `YD_GRID_THEME` via `yd_grid_window_set_theme`.
+- Language (`zh` / `en`) affects settings labels, tray menu, grid menu, note title and Rust status messages.
+- Settings callbacks (`SETTINGS_ACTION_*`): set theme (8), set language (9), toggle overlay (10), quit (11), set opacity (12).
+- Grid overlay callbacks (`GRID_EVENT_*`): 1 rect changed, 3 toggle collapse, 10 remove item, 11 open settings, 12 new grid, 13 new note, 14 sort items (index=visible grid, left=mode), 15 set theme (index), 16 set opacity (index percent), 17 delete grid (index). Dropped files arrive via `yd_grid_window_set_drop_callback`.
+- Overlay chrome: top-left collapse button (`▾`/`▸`), top-right settings menu (`⚙`) with 新建格子 / 新建便签 / 外观 (主题颜色 + 透明度 submenus) / 对齐排序 / 从格子移除 / 打开设置 / 折叠展开 / 删除此格子. Right-click opens the same menu. `yd_grid_window_set_appearance(theme_index, opacity)` feeds menu check marks.
+- Auto-hide: dragging a grid within snap distance of any monitor edge (left/right/top/bottom) docks it; it slides to a thin edge bar when the pointer leaves and expands when the pointer enters the edge band (timer polling `dock_tick`).
+- Collapsed grid renders title strip only (`display_rect` clamps height to title height); dragging moves it, resize/items/drop disabled.
+- `app/src/store.rs` holds all CRUD/file-move logic; `main.rs` only wires callbacks to native.
 - Native layer never touches desktop `SysListView32` and never repositions real desktop icons.
 
 ## Conventions
 
 - Directory names ASCII/English (user preference); UI copy in Chinese and English (language switchable).
 - C++ source ASCII-only comments; Rust comments may be Chinese.
+- `assets/yumoz.png` is the icon source; `assets/yumoz.ico` is the multi-size app icon. `app/build.rs` generates an RC script (icon `1 ICON`, `1 VERSIONINFO` with version from `CARGO_PKG_VERSION`) and links it via Windows SDK `rc.exe`; keep VERSIONINFO resource ID = 1 (other IDs are not found by `GetFileVersionInfoSize`). Settings window shows `YuDesktop v<CARGO_PKG_VERSION>` via `yd_settings_set_version`; window/tray icon loads module resource ID 1.
 - No new dependencies without checking `cargo clippy --workspace` first.
 - `Cargo.lock` is gitignored (application repo; regenerate on build).
 - Git remote: `origin` → `https://github.com/yumoz/YuDesktop.git`; default branch `master`.

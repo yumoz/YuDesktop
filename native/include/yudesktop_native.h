@@ -27,6 +27,7 @@ typedef struct {
     int top;
     int right;
     int bottom;
+    int collapsed;
     char title[128];
 } YD_GRID_RECT;
 
@@ -59,6 +60,9 @@ YD_API int yd_grid_window_set_items(const YD_GRID_ITEM_REF* items, int count);
 /* Apply the drawing theme. Returns 1 on success. */
 YD_API int yd_grid_window_set_theme(const YD_GRID_THEME* theme);
 
+/* Remember current theme index / opacity percent (for menu check marks). */
+YD_API int yd_grid_window_set_appearance(int theme_index, int opacity);
+
 /* Show / hide the overlay. Returns 1 on success. */
 YD_API int yd_grid_window_set_visible(int visible);
 
@@ -68,9 +72,15 @@ YD_API int yd_grid_window_set_language(int lang);
 /* Grid interaction events (callback receives these codes):
  *   1   rect changed by drag/resize (index, new rect in virtual coords)
  *   2   hide grid `index`
+ *   3   toggle grid `index` collapsed
  *   10  remove item (index = grid index, left = item index)
  *   11  open settings requested
  *   12  new grid requested
+ *   13  new note requested
+ *   14  sort items (index = grid index, left = sort mode 0 name / 1 kind / 2 time)
+ *   15  set theme from grid menu (index = theme index)
+ *   16  set opacity from grid menu (index = 0..100 percent)
+ *   17  delete grid `index`
  */
 typedef void (*YD_GRID_CALLBACK)(int event, int index, int left, int top, int right, int bottom);
 
@@ -84,23 +94,43 @@ YD_API int yd_grid_window_set_drop_callback(YD_GRID_DROP_CALLBACK callback);
 /* Primary monitor rect in physical pixels. */
 YD_API int yd_primary_screen_rect(int* out_x, int* out_y, int* out_w, int* out_h);
 
+/* Get the user's desktop directory (UTF-8, caller frees via yd_free_string). */
+YD_API int yd_desktop_dir(char** out_path);
+
+/* ---- Sticky notes ----
+ * Small borderless note windows with a multiline edit control. Rust owns the
+ * note list; yd_notes_sync reconciles native windows with it.
+ */
+
+typedef struct {
+    char id[64];
+    int left;
+    int top;
+    int right;
+    int bottom;
+    const char* text;
+} YD_NOTE;
+
+/* Note callback actions: 1 = rect changed, 2 = text changed, 3 = delete requested. */
+typedef void (*YD_NOTE_CALLBACK)(const char* id, int action, int left, int top, int right,
+                                 int bottom, const char* text);
+YD_API int yd_notes_set_callback(YD_NOTE_CALLBACK callback);
+YD_API int yd_notes_sync(const YD_NOTE* notes, int count);
+YD_API void yd_notes_destroy_all(void);
+YD_API int yd_notes_set_language(int lang);
+
 /* ---- Settings window + system tray ----
  * Main UI: language, theme and grid management. Minimizing or closing the
  * window hides it into the notification area.
  */
 
 /* Settings UI callback action codes:
- *   1   select grid          (index = grid index)
- *   2   new grid
- *   3   rename grid          (index, name = new title)
- *   4   delete grid          (index)
- *   5   toggle grid visible  (index)
- *   6   add item             (index, name = item path)
- *   7   remove item          (index, name = item path)
  *   8   set theme            (index = theme index)
  *   9   set language         (index = 0 zh / 1 en)
  *   10  toggle overlay visibility
  *   11  quit application
+ *   12  set grid opacity      (index = 0..100 percent)
+ *   13  set autostart         (index = 0 off / 1 on)
  */
 typedef void (*YD_SETTINGS_CALLBACK)(int action, int index, const char* name);
 
@@ -114,14 +144,17 @@ YD_API int yd_settings_set_callback(YD_SETTINGS_CALLBACK callback);
 /* Data fill API (called by Rust; events are suppressed while updating). */
 YD_API void yd_settings_begin_update(void);
 YD_API void yd_settings_add_theme(const char* label);
-YD_API void yd_settings_add_grid(const char* label);
-YD_API void yd_settings_add_item(const char* label, const char* path);
-YD_API void yd_settings_select_grid(int index);
-YD_API void yd_settings_set_title_text(const char* title);
 YD_API void yd_settings_set_theme(int index);
 YD_API void yd_settings_set_language(int lang);
+YD_API void yd_settings_set_opacity(int percent);
+YD_API void yd_settings_set_autostart(int enabled);
+YD_API void yd_settings_set_version(const char* text);
 YD_API void yd_settings_end_update(void);
 YD_API void yd_settings_set_status(const char* text);
+
+/* Auto-start with Windows (HKCU Run key). Returns 1/0. */
+YD_API int yd_autostart_is_enabled(void);
+YD_API int yd_autostart_set(int enable);
 
 /* ---- Application helpers ---- */
 
@@ -135,6 +168,9 @@ YD_API int yd_single_instance_acquire(void);
 /* Run/stop the Win32 message loop. */
 YD_API int yd_run_message_loop(void);
 YD_API void yd_quit_message_loop(void);
+
+/* Free a string allocated by this library. */
+YD_API void yd_free_string(char* s);
 
 #ifdef __cplusplus
 }

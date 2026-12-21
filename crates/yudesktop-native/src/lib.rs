@@ -4,6 +4,7 @@
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
+use std::path::PathBuf;
 
 use thiserror::Error;
 
@@ -14,6 +15,7 @@ unsafe extern "C" {
     fn yd_grid_window_set_rects(rects: *const YdGridRect, count: c_int) -> c_int;
     fn yd_grid_window_set_items(items: *const YdGridItemRef, count: c_int) -> c_int;
     fn yd_grid_window_set_theme(theme: *const YdGridTheme) -> c_int;
+    fn yd_grid_window_set_appearance(theme_index: c_int, opacity: c_int) -> c_int;
     fn yd_grid_window_set_visible(visible: c_int) -> c_int;
     fn yd_grid_window_set_language(lang: c_int) -> c_int;
     fn yd_grid_window_set_callback(
@@ -40,16 +42,29 @@ unsafe extern "C" {
     ) -> c_int;
     fn yd_settings_begin_update();
     fn yd_settings_add_theme(label: *const c_char);
-    fn yd_settings_add_grid(label: *const c_char);
-    fn yd_settings_add_item(label: *const c_char, path: *const c_char);
-    fn yd_settings_select_grid(index: c_int);
-    fn yd_settings_set_title_text(title: *const c_char);
     fn yd_settings_set_theme(index: c_int);
     fn yd_settings_set_language(lang: c_int);
+    fn yd_settings_set_opacity(percent: c_int);
+    fn yd_settings_set_autostart(enabled: c_int);
+    fn yd_settings_set_version(text: *const c_char);
     fn yd_settings_end_update();
     fn yd_settings_set_status(text: *const c_char);
+    fn yd_autostart_is_enabled() -> c_int;
+    fn yd_autostart_set(enable: c_int) -> c_int;
+
+    // Sticky notes
+    fn yd_notes_set_callback(
+        callback: Option<
+            unsafe extern "C" fn(*const c_char, c_int, c_int, c_int, c_int, c_int, *const c_char),
+        >,
+    ) -> c_int;
+    fn yd_notes_sync(notes: *const YdNote, count: c_int) -> c_int;
+    fn yd_notes_destroy_all();
+    fn yd_notes_set_language(lang: c_int) -> c_int;
 
     // App helpers
+    fn yd_desktop_dir(out_path: *mut *mut c_char) -> c_int;
+    fn yd_free_string(s: *mut c_char);
     fn yd_init_dpi_awareness();
     fn yd_single_instance_acquire() -> c_int;
     fn yd_run_message_loop() -> c_int;
@@ -64,6 +79,7 @@ pub struct YdGridRect {
     pub top: c_int,
     pub right: c_int,
     pub bottom: c_int,
+    pub collapsed: c_int,
     pub title: [c_char; 128],
 }
 
@@ -74,6 +90,7 @@ impl Default for YdGridRect {
             top: 0,
             right: 0,
             bottom: 0,
+            collapsed: 0,
             title: [0; 128],
         }
     }
@@ -173,6 +190,16 @@ pub fn grid_window_set_theme(theme: &YdGridTheme) -> Result<(), NativeError> {
     }
 }
 
+/// 告知覆盖层当前主题索引与透明度（用于右键菜单勾选状态）。
+pub fn grid_window_set_appearance(theme_index: i32, opacity: i32) -> Result<(), NativeError> {
+    let ok = unsafe { yd_grid_window_set_appearance(theme_index as c_int, opacity as c_int) };
+    if ok == 1 {
+        Ok(())
+    } else {
+        Err(NativeError::Win32(-1))
+    }
+}
+
 /// 显示/隐藏格子覆盖窗口。
 pub fn grid_window_set_visible(visible: bool) -> Result<(), NativeError> {
     let ok = unsafe { yd_grid_window_set_visible(if visible { 1 } else { 0 }) };
@@ -220,9 +247,15 @@ pub struct GridEvent {
 
 pub const GRID_EVENT_RECT_CHANGED: i32 = 1;
 pub const GRID_EVENT_HIDE: i32 = 2;
+pub const GRID_EVENT_TOGGLE_COLLAPSE: i32 = 3;
 pub const GRID_EVENT_REMOVE_ITEM: i32 = 10;
 pub const GRID_EVENT_OPEN_SETTINGS: i32 = 11;
 pub const GRID_EVENT_NEW_GRID: i32 = 12;
+pub const GRID_EVENT_NEW_NOTE: i32 = 13;
+pub const GRID_EVENT_SORT_ITEMS: i32 = 14;
+pub const GRID_EVENT_SET_THEME: i32 = 15;
+pub const GRID_EVENT_SET_OPACITY: i32 = 16;
+pub const GRID_EVENT_DELETE_GRID: i32 = 17;
 
 static GRID_CALLBACK: std::sync::atomic::AtomicPtr<()> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
@@ -321,6 +354,138 @@ pub fn grid_window_clear_drop_callback() {
     }
 }
 
+/// 获取 Windows 桌面目录。
+pub fn desktop_dir() -> Result<PathBuf, NativeError> {
+    let mut ptr: *mut c_char = std::ptr::null_mut();
+    let ok = unsafe { yd_desktop_dir(&mut ptr) };
+    if ok != 1 {
+        return Err(NativeError::Win32(ok));
+    }
+    if ptr.is_null() {
+        return Err(NativeError::Win32(-1));
+    }
+    let s = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+    unsafe { yd_free_string(ptr) };
+    if s.is_empty() {
+        return Err(NativeError::Win32(-1));
+    }
+    Ok(PathBuf::from(s))
+}
+
+/// C ABI 结构：传给原生层的便签数据（字符串指针在调用期间有效）。
+#[repr(C)]
+#[derive(Debug)]
+pub struct YdNote {
+    pub id: [c_char; 64],
+    pub left: c_int,
+    pub top: c_int,
+    pub right: c_int,
+    pub bottom: c_int,
+    pub text: *const c_char,
+}
+
+/// 便签回调事件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteEvent {
+    pub id: String,
+    /// 1 = 位置大小变化，2 = 文本变化，3 = 请求删除
+    pub action: i32,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub text: String,
+}
+
+pub const NOTE_ACTION_RECT: i32 = 1;
+pub const NOTE_ACTION_TEXT: i32 = 2;
+pub const NOTE_ACTION_DELETE: i32 = 3;
+
+static NOTE_CALLBACK: std::sync::atomic::AtomicPtr<()> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+unsafe extern "C" fn note_callback_bridge(
+    id: *const c_char,
+    action: c_int,
+    left: c_int,
+    top: c_int,
+    right: c_int,
+    bottom: c_int,
+    text: *const c_char,
+) {
+    let ptr = NOTE_CALLBACK.load(std::sync::atomic::Ordering::SeqCst);
+    if ptr.is_null() || id.is_null() {
+        return;
+    }
+    let cb = &*(ptr as *const Box<dyn Fn(NoteEvent) + Send + Sync>);
+    let id = CStr::from_ptr(id).to_string_lossy().into_owned();
+    let text = if text.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(text).to_string_lossy().into_owned()
+    };
+    cb(NoteEvent {
+        id,
+        action,
+        left,
+        top,
+        right,
+        bottom,
+        text,
+    });
+}
+
+/// 设置便签回调。
+pub fn notes_set_callback<F>(callback: F) -> Result<(), NativeError>
+where
+    F: Fn(NoteEvent) + Send + Sync + 'static,
+{
+    let boxed: Box<Box<dyn Fn(NoteEvent) + Send + Sync>> = Box::new(Box::new(callback));
+    let ptr = Box::into_raw(boxed) as *mut ();
+    NOTE_CALLBACK.store(ptr, std::sync::atomic::Ordering::SeqCst);
+    if unsafe { yd_notes_set_callback(Some(note_callback_bridge)) } == 1 {
+        Ok(())
+    } else {
+        NOTE_CALLBACK.store(std::ptr::null_mut(), std::sync::atomic::Ordering::SeqCst);
+        Err(NativeError::Win32(-1))
+    }
+}
+
+/// 清除便签回调（释放闭包）。
+pub fn notes_clear_callback() {
+    let ptr = NOTE_CALLBACK.swap(std::ptr::null_mut(), std::sync::atomic::Ordering::SeqCst);
+    if !ptr.is_null() {
+        unsafe {
+            drop(Box::from_raw(
+                ptr as *mut Box<dyn Fn(NoteEvent) + Send + Sync>,
+            ))
+        };
+    }
+}
+
+/// 把便签列表同步给原生层（创建/更新/销毁窗口）。
+pub fn notes_sync(notes: &[YdNote]) -> Result<(), NativeError> {
+    let ok = unsafe { yd_notes_sync(notes.as_ptr(), notes.len() as c_int) };
+    if ok == 1 {
+        Ok(())
+    } else {
+        Err(NativeError::Win32(-1))
+    }
+}
+
+pub fn notes_destroy_all() {
+    unsafe { yd_notes_destroy_all() }
+}
+
+pub fn notes_set_language(lang: i32) -> Result<(), NativeError> {
+    let ok = unsafe { yd_notes_set_language(lang as c_int) };
+    if ok == 1 {
+        Ok(())
+    } else {
+        Err(NativeError::Win32(-1))
+    }
+}
+
 /// 设置界面回调事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsEvent {
@@ -332,17 +497,12 @@ pub struct SettingsEvent {
     pub name: String,
 }
 
-pub const SETTINGS_ACTION_SELECT_GRID: i32 = 1;
-pub const SETTINGS_ACTION_NEW_GRID: i32 = 2;
-pub const SETTINGS_ACTION_RENAME_GRID: i32 = 3;
-pub const SETTINGS_ACTION_DELETE_GRID: i32 = 4;
-pub const SETTINGS_ACTION_TOGGLE_GRID: i32 = 5;
-pub const SETTINGS_ACTION_ADD_ITEM: i32 = 6;
-pub const SETTINGS_ACTION_REMOVE_ITEM: i32 = 7;
 pub const SETTINGS_ACTION_SET_THEME: i32 = 8;
 pub const SETTINGS_ACTION_SET_LANGUAGE: i32 = 9;
 pub const SETTINGS_ACTION_TOGGLE_OVERLAY: i32 = 10;
 pub const SETTINGS_ACTION_QUIT: i32 = 11;
+pub const SETTINGS_ACTION_SET_OPACITY: i32 = 12;
+pub const SETTINGS_ACTION_SET_AUTOSTART: i32 = 13;
 
 static SETTINGS_CALLBACK: std::sync::atomic::AtomicPtr<()> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
@@ -429,35 +589,36 @@ pub fn settings_add_theme(label: &str) {
     }
 }
 
-pub fn settings_add_grid(label: &str) {
-    if let Ok(c) = to_cstring(label) {
-        unsafe { yd_settings_add_grid(c.as_ptr()) }
-    }
-}
-
-pub fn settings_add_item(label: &str, path: &str) {
-    if let (Ok(l), Ok(p)) = (to_cstring(label), to_cstring(path)) {
-        unsafe { yd_settings_add_item(l.as_ptr(), p.as_ptr()) }
-    }
-}
-
-/// 选中格子列表项；传负数清空选择。
-pub fn settings_select_grid(index: i32) {
-    unsafe { yd_settings_select_grid(index as c_int) }
-}
-
-pub fn settings_set_title_text(title: &str) {
-    if let Ok(c) = to_cstring(title) {
-        unsafe { yd_settings_set_title_text(c.as_ptr()) }
-    }
-}
-
 pub fn settings_set_theme(index: i32) {
     unsafe { yd_settings_set_theme(index as c_int) }
 }
 
 pub fn settings_set_language(lang: i32) {
     unsafe { yd_settings_set_language(lang as c_int) }
+}
+
+pub fn settings_set_opacity(percent: i32) {
+    unsafe { yd_settings_set_opacity(percent as c_int) }
+}
+
+pub fn settings_set_autostart(enabled: bool) {
+    unsafe { yd_settings_set_autostart(if enabled { 1 } else { 0 }) }
+}
+
+pub fn settings_set_version(text: &str) {
+    if let Ok(c) = to_cstring(text) {
+        unsafe { yd_settings_set_version(c.as_ptr()) }
+    }
+}
+
+/// 是否已设置开机自启动（HKCU Run 键）。
+pub fn autostart_is_enabled() -> bool {
+    unsafe { yd_autostart_is_enabled() == 1 }
+}
+
+/// 开启/关闭开机自启动，返回是否成功。
+pub fn autostart_set(enable: bool) -> bool {
+    unsafe { yd_autostart_set(if enable { 1 } else { 0 }) == 1 }
 }
 
 pub fn settings_end_update() {

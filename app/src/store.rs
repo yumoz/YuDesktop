@@ -1,10 +1,12 @@
-//! 格子业务层：新建/重命名/删除格子、增删格子项目、主题与语言持久化。
+//! 格子业务层：新建/重命名/删除/折叠格子、把项目移动进格子目录、排序、便签、主题/语言/透明度持久化。
 //!
-//! 不调用任何整理/移动文件逻辑；桌面格子里只保存项目的路径引用。
+//! 拖入/添加项目采用“移动”语义：源文件被移动到 exe 同目录的 `grids/<grid-id>/`
+//! 文件夹中，桌面原图标随之消失；移除项目/删除格子时尽量移回桌面。不会删除用户文件。
 
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
-use yudesktop_core::grid::{truncate_utf8, GridConfig, GridError, GridItem};
+use yudesktop_core::grid::{truncate_utf8, GridConfig, GridError, GridItem, ItemSortMode};
 use yudesktop_core::theme::{self, GridTheme};
 
 pub const LANG_ZH: i32 = 0;
@@ -29,8 +31,10 @@ pub struct RemovedItem {
 pub struct GridStore {
     pub config: GridConfig,
     pub config_path: PathBuf,
-    /// 主屏区域 (origin_x, origin_y, w, h)，用于摆放新建格子
+    /// 主屏区域 (origin_x, origin_y, w, h)，用于摆放新建格子/便签
     pub screen: (i32, i32, i32, i32),
+    /// 移除格子项目时文件移回的目标目录（通常是桌面）；None 时原地保留
+    pub restore_dir: Option<PathBuf>,
 }
 
 impl GridStore {
@@ -39,6 +43,7 @@ impl GridStore {
             config,
             config_path,
             screen,
+            restore_dir: None,
         }
     }
 
@@ -70,6 +75,15 @@ impl GridStore {
     /// 当前主题。
     pub fn theme(&self) -> &'static GridTheme {
         theme::theme_by_id(&self.config.theme)
+    }
+
+    /// 格子文件仓库目录：exe 同目录的 `grids/<grid-id>/`。
+    pub fn storage_dir(&self, grid_id: &str) -> PathBuf {
+        self.config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("grids")
+            .join(grid_id)
     }
 
     fn error_text(&self, err: GridError) -> String {
@@ -113,23 +127,7 @@ impl GridStore {
         Ok(idx)
     }
 
-    /// 重命名格子，返回新标题。
-    pub fn rename_grid(&mut self, index: usize, title: &str) -> Result<String, String> {
-        let id = self
-            .config
-            .grids
-            .get(index)
-            .map(|g| g.id.clone())
-            .ok_or_else(|| self.pick("格子不存在", "Grid not found"))?;
-        self.config
-            .rename_grid(&id, title)
-            .map_err(|e| self.error_text(e))?;
-        let new_title = self.config.grids[index].title.clone();
-        self.save()?;
-        Ok(new_title)
-    }
-
-    /// 删除格子，返回被删格子的标题。
+    /// 删除格子（仓库里的文件尝试移回桌面），返回被删格子的标题。
     pub fn delete_grid(&mut self, index: usize) -> Result<String, String> {
         let grid = self
             .config
@@ -137,29 +135,37 @@ impl GridStore {
             .get(index)
             .cloned()
             .ok_or_else(|| self.pick("格子不存在", "Grid not found"))?;
+        let storage = self.storage_dir(&grid.id);
+        for it in &grid.items {
+            if path_is_within(Path::new(&it.path), &storage) {
+                self.restore_stored_file(&it.path, &storage);
+            }
+        }
         self.config.delete_grid(&grid.id);
+        let _ = std::fs::remove_dir(&storage);
         self.save()?;
         Ok(grid.title)
     }
 
-    /// 切换格子显示/隐藏，返回（新状态, 标题）。
-    pub fn toggle_grid(&mut self, index: usize) -> Result<(bool, String), String> {
-        let (id, visible, title) = {
-            let g = self
-                .config
-                .grids
-                .get(index)
-                .ok_or_else(|| self.pick("格子不存在", "Grid not found"))?;
-            (g.id.clone(), !g.visible, g.title.clone())
+    fn restore_stored_file(&self, path: &str, storage: &Path) -> bool {
+        let src = Path::new(path);
+        if !path_is_within(src, storage) || !src.exists() {
+            return false;
+        }
+        let Some(dir) = &self.restore_dir else {
+            return false;
         };
-        self.config
-            .set_grid_visible(&id, visible)
-            .map_err(|e| self.error_text(e))?;
-        self.save()?;
-        Ok((visible, title))
+        if std::fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+        let Some(name) = src.file_name() else {
+            return false;
+        };
+        let dest = unique_dest(dir, name);
+        move_path(src, &dest).is_ok()
     }
 
-    /// 把项目加入指定格子（按配置索引）。
+    /// 把项目移动进指定格子（按配置索引）的仓库目录并登记。
     pub fn add_item(&mut self, index: usize, path: &str) -> Result<AddOutcome, String> {
         let (id, title) = self
             .config
@@ -167,21 +173,63 @@ impl GridStore {
             .get(index)
             .map(|g| (g.id.clone(), g.title.clone()))
             .ok_or_else(|| self.pick("格子不存在", "Grid not found"))?;
-        let added = self
-            .config
-            .add_item(&id, path)
-            .map_err(|e| self.error_text(e))?;
-        if added {
-            self.save()?;
+        let src = Path::new(path);
+        if !src.exists() {
+            return Err(self.error_text(GridError::PathMissing));
         }
-        Ok(AddOutcome {
-            added,
-            name: GridItem::from_path(path).name,
-            grid_title: title,
-        })
+        if let Some(g) = self.config.grid_by_id(&id) {
+            if g.items.iter().any(|it| it.path.eq_ignore_ascii_case(path)) {
+                return Ok(AddOutcome {
+                    added: false,
+                    name: GridItem::from_path(path).name,
+                    grid_title: title,
+                });
+            }
+        }
+
+        let storage = self.storage_dir(&id);
+        let dest = if path_is_within(src, &storage) {
+            src.to_path_buf()
+        } else {
+            std::fs::create_dir_all(&storage).map_err(|e| {
+                format!(
+                    "{}: {e}",
+                    self.pick("创建格子目录失败", "Failed to create grid folder")
+                )
+            })?;
+            let Some(name) = src.file_name() else {
+                return Err(self.pick("无效路径", "Invalid path"));
+            };
+            let dest = unique_dest(&storage, name);
+            move_path(src, &dest).map_err(|e| {
+                format!("{}: {e}", self.pick("移动文件失败", "Failed to move file"))
+            })?;
+            dest
+        };
+        let dest_str = dest.to_string_lossy().into_owned();
+        let name = GridItem::from_path(&dest_str).name;
+        match self.config.add_item(&id, &dest_str) {
+            Ok(true) => {
+                self.save()?;
+                Ok(AddOutcome {
+                    added: true,
+                    name,
+                    grid_title: title,
+                })
+            }
+            Ok(false) => Ok(AddOutcome {
+                added: false,
+                name,
+                grid_title: title,
+            }),
+            Err(e) => {
+                let _ = move_path(&dest, src);
+                Err(self.error_text(e))
+            }
+        }
     }
 
-    /// 把项目加入指定可见格子（桌面覆盖层使用的可见索引）。
+    /// 把项目移动进指定可见格子（桌面覆盖层使用的可见索引）。
     pub fn add_item_to_visible(
         &mut self,
         visible_index: usize,
@@ -198,22 +246,7 @@ impl GridStore {
         self.add_item(index, path).map(Some)
     }
 
-    /// 从格子移除项目（按路径），返回是否真的移除。
-    pub fn remove_item(&mut self, index: usize, path: &str) -> Result<bool, String> {
-        let id = self
-            .config
-            .grids
-            .get(index)
-            .map(|g| g.id.clone())
-            .ok_or_else(|| self.pick("格子不存在", "Grid not found"))?;
-        let removed = self.config.remove_item(&id, path);
-        if removed {
-            self.save()?;
-        }
-        Ok(removed)
-    }
-
-    /// 从可见格子中按项目索引移除（桌面覆盖层右键菜单）。
+    /// 从可见格子中按项目索引移除（桌面覆盖层菜单）。
     pub fn remove_item_from_visible(
         &mut self,
         visible_index: usize,
@@ -233,12 +266,49 @@ impl GridStore {
         };
         let removed = self.config.remove_item(&id, &path);
         if removed {
+            let storage = self.storage_dir(&id);
+            let _ = self.restore_stored_file(&path, &storage);
             self.save()?;
         }
         Ok(removed.then_some(RemovedItem {
             name,
             grid_title: title,
         }))
+    }
+
+    /// 切换可见格子的折叠状态，返回（是否已折叠, 标题）。
+    pub fn toggle_visible_collapsed(
+        &mut self,
+        visible_index: usize,
+    ) -> Result<Option<(bool, String)>, String> {
+        let (id, title, cur) = match self.config.visible_grids().get(visible_index) {
+            Some(g) => (g.id.clone(), g.title.clone(), g.collapsed),
+            None => return Ok(None),
+        };
+        let collapsed = self
+            .config
+            .set_grid_collapsed(&id, !cur)
+            .map_err(|e| self.error_text(e))?;
+        self.save()?;
+        Ok(Some((collapsed, title)))
+    }
+
+    /// 对可见格子内项目排序，返回（项目数量, 标题）。
+    pub fn sort_items_visible(
+        &mut self,
+        visible_index: usize,
+        code: i32,
+    ) -> Result<Option<(usize, String)>, String> {
+        let (id, title) = match self.config.visible_grids().get(visible_index) {
+            Some(g) => (g.id.clone(), g.title.clone()),
+            None => return Ok(None),
+        };
+        let count = self
+            .config
+            .sort_grid_items(&id, ItemSortMode::from_code(code))
+            .ok_or_else(|| self.pick("格子不存在", "Grid not found"))?;
+        self.save()?;
+        Ok(Some((count, title)))
     }
 
     /// 设置主题（按 THEMES 索引）。
@@ -257,6 +327,14 @@ impl GridStore {
         self.config.language = if code == LANG_EN { "en" } else { "zh" }.to_string();
         self.save()?;
         Ok(code)
+    }
+
+    /// 设置格子不透明度（0-100 百分比），返回实际生效值。
+    pub fn set_opacity(&mut self, percent: i32) -> Result<u8, String> {
+        let v = percent.clamp(0, 100) as u8;
+        self.config.opacity = v;
+        self.save()?;
+        Ok(v)
     }
 
     /// 切换桌面格子总开关，返回新状态。
@@ -286,16 +364,123 @@ impl GridStore {
         Ok(())
     }
 
-    /// 隐藏可见格子，返回其标题。
-    pub fn hide_visible_grid(&mut self, visible_index: usize) -> Result<Option<String>, String> {
-        let (id, title) = match self.config.visible_grids().get(visible_index) {
-            Some(g) => (g.id.clone(), g.title.clone()),
+    /// 删除可见格子（仓库文件移回桌面），返回被删格子标题。
+    pub fn delete_visible_grid(&mut self, visible_index: usize) -> Result<Option<String>, String> {
+        let id = match self.config.visible_grids().get(visible_index) {
+            Some(g) => g.id.clone(),
             None => return Ok(None),
         };
-        self.config.close_grid(&id);
-        self.save()?;
-        Ok(Some(title))
+        let index = match self.config.grids.iter().position(|g| g.id == id) {
+            Some(i) => i,
+            None => return Ok(None),
+        };
+        self.delete_grid(index).map(Some)
     }
+
+    /// 新建便签，返回新便签 id。
+    pub fn create_note(&mut self) -> Result<String, String> {
+        let id = self.config.create_note(self.screen);
+        self.save()?;
+        Ok(id)
+    }
+
+    /// 删除便签。
+    pub fn delete_note(&mut self, id: &str) -> Result<bool, String> {
+        let ok = self.config.delete_note(id);
+        if ok {
+            self.save()?;
+        }
+        Ok(ok)
+    }
+
+    /// 更新便签位置大小。
+    pub fn update_note_rect(&mut self, id: &str, rect: (i32, i32, i32, i32)) -> Result<(), String> {
+        if self.config.update_note_rect(id, rect) {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// 更新便签文本。
+    pub fn update_note_text(&mut self, id: &str, text: &str) -> Result<(), String> {
+        if self.config.update_note_text(id, text) {
+            self.save()?;
+        }
+        Ok(())
+    }
+}
+
+/// path 是否位于 dir 目录内（大小写不敏感，简单前缀判断）。
+fn path_is_within(path: &Path, dir: &Path) -> bool {
+    let p = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    let d = dir
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_lowercase()
+        .trim_end_matches('\\')
+        .to_string();
+    p == d || p.starts_with(&format!("{d}\\"))
+}
+
+/// 在目标目录中为 file_name 生成不冲突的路径（重名追加 _1、_2 ...）。
+fn unique_dest(dir: &Path, file_name: &OsStr) -> PathBuf {
+    let candidate = dir.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let p = Path::new(file_name);
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_os_string())
+        .unwrap_or_else(|| file_name.to_os_string());
+    let ext = p.extension().map(|e| e.to_os_string());
+    for i in 1..10000 {
+        let mut nm = stem.clone();
+        nm.push(format!("_{i}"));
+        if let Some(e) = &ext {
+            nm.push(".");
+            nm.push(e);
+        }
+        let c = dir.join(&nm);
+        if !c.exists() {
+            return c;
+        }
+    }
+    candidate
+}
+
+fn copy_recursive(from: &Path, to: &Path) -> std::io::Result<()> {
+    if from.is_dir() {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            copy_recursive(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(from, to)?;
+        Ok(())
+    }
+}
+
+/// 移动文件/文件夹；跨卷时退化为递归复制后删除源。
+pub fn move_path(from: &Path, to: &Path) -> Result<(), String> {
+    if from == to {
+        return Ok(());
+    }
+    if std::fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    copy_recursive(from, to).map_err(|e| e.to_string())?;
+    if from.is_dir() {
+        std::fs::remove_dir_all(from).map_err(|e| e.to_string())?;
+    } else {
+        std::fs::remove_file(from).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -304,7 +489,9 @@ mod tests {
 
     fn store_in(dir: &std::path::Path) -> GridStore {
         let cfg = GridConfig::default_grids(0, 0, 1920, 1080);
-        GridStore::new(cfg, dir.join("grid.json"), (0, 0, 1920, 1080))
+        let mut s = GridStore::new(cfg, dir.join("grid.json"), (0, 0, 1920, 1080));
+        s.restore_dir = Some(dir.join("desk"));
+        s
     }
 
     #[test]
@@ -315,13 +502,9 @@ mod tests {
         assert_eq!(idx, 1);
         assert_eq!(s.config.grids[idx].title, "新格子 1");
 
-        let title = s.rename_grid(idx, "  工作  ").unwrap();
-        assert_eq!(title, "工作");
-        assert_eq!(s.rename_grid(idx, "  "), Err("标题不能为空".to_string()));
-
-        let (visible, _) = s.toggle_grid(idx).unwrap();
-        assert!(!visible);
-        assert_eq!(s.config.visible_grids().len(), 1);
+        let id = s.config.grids[idx].id.clone();
+        s.config.rename_grid(&id, "工作").unwrap();
+        assert_eq!(s.config.grids[idx].title, "工作");
 
         let removed = s.delete_grid(idx).unwrap();
         assert_eq!(removed, "工作");
@@ -329,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn add_and_remove_items() {
+    fn add_item_moves_file_and_remove_moves_it_back() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = store_in(dir.path());
         let file = dir.path().join("demo.txt");
@@ -340,25 +523,126 @@ mod tests {
         assert!(out.added);
         assert_eq!(out.name, "demo.txt");
         assert_eq!(out.grid_title, "常用应用");
+        // 源文件已被移动（不是复制）
+        assert!(!file.exists());
+        let stored = s.storage_dir("grid-1").join("demo.txt");
+        assert!(stored.exists());
+        assert_eq!(s.config.grids[0].items.len(), 1);
+        assert_eq!(s.config.grids[0].items[0].path, stored.to_string_lossy());
 
-        let dup = s.add_item(0, &path).unwrap();
+        // 再次加入已在仓库中的同一路径 → 判重
+        let dup = s.add_item(0, &stored.to_string_lossy()).unwrap();
         assert!(!dup.added);
         assert_eq!(s.config.grids[0].items.len(), 1);
 
-        let out2 = s
-            .add_item_to_visible(0, &path)
-            .unwrap()
-            .expect("visible grid exists");
-        assert!(!out2.added);
-        assert!(s.add_item_to_visible(5, &path).unwrap().is_none());
-
+        // 移除 → 文件移回桌面目录
         let removed = s
             .remove_item_from_visible(0, 0)
             .unwrap()
             .expect("item removed");
         assert_eq!(removed.name, "demo.txt");
         assert!(s.config.grids[0].items.is_empty());
-        assert!(!s.remove_item(0, &path).unwrap());
+        assert!(!stored.exists());
+        assert!(dir.path().join("desk").join("demo.txt").exists());
+    }
+
+    #[test]
+    fn add_item_unique_names_and_invalid_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = store_in(dir.path());
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("same.txt"), "1").unwrap();
+        std::fs::write(b.join("same.txt"), "2").unwrap();
+
+        assert!(
+            s.add_item(0, &a.join("same.txt").to_string_lossy())
+                .unwrap()
+                .added
+        );
+        assert!(
+            s.add_item(0, &b.join("same.txt").to_string_lossy())
+                .unwrap()
+                .added
+        );
+        assert!(s.storage_dir("grid-1").join("same.txt").exists());
+        assert!(s.storage_dir("grid-1").join("same_1.txt").exists());
+
+        assert!(s.add_item(0, "Z:/no/such/file").is_err());
+        assert!(s
+            .add_item_to_visible(5, "Z:/no/such/file")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn delete_grid_restores_stored_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = store_in(dir.path());
+        let file = dir.path().join("keep.txt");
+        std::fs::write(&file, "x").unwrap();
+        let idx = s.create_grid(Some("临时")).unwrap();
+        s.add_item(idx, &file.to_string_lossy()).unwrap();
+        assert!(s
+            .storage_dir(&s.config.grids[idx].id)
+            .join("keep.txt")
+            .exists());
+
+        s.delete_grid(idx).unwrap();
+        assert!(dir.path().join("desk").join("keep.txt").exists());
+
+        // 通过可见索引删除（桌面菜单入口）
+        let idx2 = s.create_grid(Some("临时2")).unwrap();
+        let file2 = dir.path().join("keep2.txt");
+        std::fs::write(&file2, "x").unwrap();
+        s.add_item(idx2, &file2.to_string_lossy()).unwrap();
+        let visible_idx = s
+            .config
+            .visible_grids()
+            .iter()
+            .position(|g| g.title == "临时2")
+            .unwrap();
+        assert_eq!(
+            s.delete_visible_grid(visible_idx).unwrap().as_deref(),
+            Some("临时2")
+        );
+        assert!(dir.path().join("desk").join("keep2.txt").exists());
+        assert!(s.delete_visible_grid(99).unwrap().is_none());
+    }
+
+    #[test]
+    fn collapse_sort_opacity_and_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = store_in(dir.path());
+        let (collapsed, _) = s.toggle_visible_collapsed(0).unwrap().unwrap();
+        assert!(collapsed);
+        assert!(s.config.grids[0].collapsed);
+
+        let mut names = Vec::new();
+        for n in ["b.txt", "a.txt"] {
+            let p = dir.path().join(n);
+            std::fs::write(&p, "x").unwrap();
+            names.push(p);
+        }
+        s.add_item(0, &names[0].to_string_lossy()).unwrap();
+        s.add_item(0, &names[1].to_string_lossy()).unwrap();
+        let (count, _) = s.sort_items_visible(0, 0).unwrap().unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(s.config.grids[0].items[0].name, "a.txt");
+        assert!(s.sort_items_visible(9, 0).unwrap().is_none());
+
+        assert_eq!(s.set_opacity(150).unwrap(), 100);
+        assert_eq!(s.set_opacity(40).unwrap(), 40);
+        assert_eq!(s.config.opacity, 40);
+
+        let note = s.create_note().unwrap();
+        s.update_note_text(&note, "todo").unwrap();
+        s.update_note_rect(&note, (1, 2, 200, 300)).unwrap();
+        assert_eq!(s.config.notes[0].text, "todo");
+        assert!(s.delete_note(&note).unwrap());
+        assert!(!s.delete_note(&note).unwrap());
     }
 
     #[test]
@@ -383,8 +667,8 @@ mod tests {
         let g = &s.config.grids[0];
         assert_eq!((g.left, g.top, g.right, g.bottom), (10, 20, 300, 400));
 
-        let hidden = s.hide_visible_grid(0).unwrap();
-        assert_eq!(hidden.as_deref(), Some("常用应用"));
+        let deleted = s.delete_visible_grid(0).unwrap();
+        assert_eq!(deleted.as_deref(), Some("常用应用"));
         assert!(s.config.visible_grids().is_empty());
 
         let reloaded = GridConfig::load(&s.config_path).unwrap();

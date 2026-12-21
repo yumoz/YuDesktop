@@ -1,4 +1,4 @@
-//! 格子配置模型：桌面分区矩形、格子内项目（应用快捷方式/文件/文件夹）、主题与语言。
+//! 格子配置模型：桌面分区矩形、格子内项目（应用快捷方式/文件/文件夹）、便签、主题与语言。
 //!
 //! 平台无关，可独立单测；持久化到 exe 同目录的 grid.json（便携版要求）。
 
@@ -19,6 +19,10 @@ fn default_language() -> String {
     "zh".to_string()
 }
 
+fn default_opacity() -> u8 {
+    100
+}
+
 /// 把 UTF-8 字符串截断到不超过 `max_bytes` 字节，且不破坏字符边界。
 pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
@@ -29,6 +33,27 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     s[..end].trim_end().to_string()
+}
+
+/// 格子内项目的排序方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemSortMode {
+    /// 按名称（不区分大小写）
+    Name,
+    /// 按类型（扩展名），同类型再按名称
+    Kind,
+    /// 按修改时间（新 -> 旧），再按名称
+    Modified,
+}
+
+impl ItemSortMode {
+    pub fn from_code(code: i32) -> Self {
+        match code {
+            1 => Self::Kind,
+            2 => Self::Modified,
+            _ => Self::Name,
+        }
+    }
 }
 
 /// 格子里的一个项目（快捷方式、应用、文件或文件夹）。
@@ -78,6 +103,9 @@ pub struct Grid {
     /// 是否显示（隐藏后不绘制、不接收拖放）
     #[serde(default = "default_true")]
     pub visible: bool,
+    /// 是否折叠（只显示标题栏）
+    #[serde(default)]
+    pub collapsed: bool,
     /// 格子内项目
     #[serde(default)]
     pub items: Vec<GridItem>,
@@ -97,6 +125,7 @@ impl Grid {
             right: rect.2,
             bottom: rect.3,
             visible: true,
+            collapsed: false,
             items: Vec::new(),
         }
     }
@@ -117,6 +146,70 @@ impl Grid {
     pub fn height(&self) -> i32 {
         self.bottom - self.top
     }
+
+    /// 对格子内项目排序，返回项目数量。
+    pub fn sort_items(&mut self, mode: ItemSortMode) -> usize {
+        let key_name = |it: &GridItem| it.name.to_lowercase();
+        match mode {
+            ItemSortMode::Name => {
+                self.items.sort_by_key(key_name);
+            }
+            ItemSortMode::Kind => {
+                let key_kind = |it: &GridItem| {
+                    Path::new(&it.path)
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                        .unwrap_or_default()
+                };
+                self.items.sort_by(|a, b| {
+                    key_kind(a)
+                        .cmp(&key_kind(b))
+                        .then_with(|| key_name(a).cmp(&key_name(b)))
+                });
+            }
+            ItemSortMode::Modified => {
+                let mtime =
+                    |it: &GridItem| std::fs::metadata(&it.path).and_then(|m| m.modified()).ok();
+                self.items.sort_by(|a, b| {
+                    let ta = mtime(a);
+                    let tb = mtime(b);
+                    // 新的排前面；取不到时间的排后面
+                    match (ta, tb) {
+                        (Some(x), Some(y)) => y.cmp(&x).then_with(|| key_name(a).cmp(&key_name(b))),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => key_name(a).cmp(&key_name(b)),
+                    }
+                });
+            }
+        }
+        self.items.len()
+    }
+}
+
+/// 桌面便签。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    pub id: String,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    #[serde(default)]
+    pub text: String,
+}
+
+impl Note {
+    pub fn new(id: impl Into<String>, rect: (i32, i32, i32, i32)) -> Self {
+        Self {
+            id: id.into(),
+            left: rect.0,
+            top: rect.1,
+            right: rect.2,
+            bottom: rect.3,
+            text: String::new(),
+        }
+    }
 }
 
 /// 格子配置错误。
@@ -135,6 +228,9 @@ pub enum GridError {
 pub struct GridConfig {
     #[serde(default)]
     pub grids: Vec<Grid>,
+    /// 桌面便签
+    #[serde(default)]
+    pub notes: Vec<Note>,
     /// 主题 id（见 theme::THEMES）
     #[serde(default = "default_theme")]
     pub theme: String,
@@ -144,15 +240,20 @@ pub struct GridConfig {
     /// 桌面格子总开关（全局显示/隐藏）
     #[serde(default = "default_true")]
     pub visible: bool,
+    /// 格子填充不透明度百分比（0-100）
+    #[serde(default = "default_opacity")]
+    pub opacity: u8,
 }
 
 impl Default for GridConfig {
     fn default() -> Self {
         Self {
             grids: Vec::new(),
+            notes: Vec::new(),
             theme: default_theme(),
             language: default_language(),
             visible: true,
+            opacity: default_opacity(),
         }
     }
 }
@@ -246,6 +347,13 @@ impl GridConfig {
         Ok(grid.visible)
     }
 
+    /// 设置格子折叠状态，返回新状态。
+    pub fn set_grid_collapsed(&mut self, id: &str, collapsed: bool) -> Result<bool, GridError> {
+        let grid = self.grid_by_id_mut(id).ok_or(GridError::NotFound)?;
+        grid.collapsed = collapsed;
+        Ok(grid.collapsed)
+    }
+
     /// 关闭指定格子（隐藏，不删除配置）。
     pub fn close_grid(&mut self, id: &str) -> bool {
         if let Some(g) = self.grid_by_id_mut(id) {
@@ -282,6 +390,68 @@ impl GridConfig {
             return grid.items.len() != before;
         }
         false
+    }
+
+    /// 对指定格子的项目排序，返回项目数量。
+    pub fn sort_grid_items(&mut self, grid_id: &str, mode: ItemSortMode) -> Option<usize> {
+        let grid = self.grid_by_id_mut(grid_id)?;
+        Some(grid.sort_items(mode))
+    }
+
+    /// 生成不冲突的新便签 id。
+    pub fn next_note_id(&self) -> String {
+        let mut n = self.notes.len() + 1;
+        loop {
+            let id = format!("note-{n}");
+            if !self.notes.iter().any(|x| x.id == id) {
+                return id;
+            }
+            n += 1;
+        }
+    }
+
+    /// 新建便签，返回新便签 id。
+    pub fn create_note(&mut self, screen: (i32, i32, i32, i32)) -> String {
+        let id = self.next_note_id();
+        let (sx, sy, sw, sh) = screen;
+        let w = 280.min((sw - 60).max(180));
+        let h = 220.min((sh - 100).max(140));
+        let n = (self.notes.len() % 6) as i32;
+        let left = (sx + sw - w - 80 - n * 30).max(sx + 20);
+        let top = (sy + 100 + n * 30).min((sy + sh - h - 20).max(sy + 20));
+        self.notes
+            .push(Note::new(id.clone(), (left, top, left + w, top + h)));
+        id
+    }
+
+    /// 删除便签。
+    pub fn delete_note(&mut self, id: &str) -> bool {
+        let before = self.notes.len();
+        self.notes.retain(|n| n.id != id);
+        self.notes.len() != before
+    }
+
+    /// 更新便签位置/大小。
+    pub fn update_note_rect(&mut self, id: &str, rect: (i32, i32, i32, i32)) -> bool {
+        if let Some(n) = self.notes.iter_mut().find(|n| n.id == id) {
+            n.left = rect.0;
+            n.top = rect.1;
+            n.right = rect.2;
+            n.bottom = rect.3;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 更新便签文本。
+    pub fn update_note_text(&mut self, id: &str, text: &str) -> bool {
+        if let Some(n) = self.notes.iter_mut().find(|n| n.id == id) {
+            n.text = text.to_string();
+            true
+        } else {
+            false
+        }
     }
 
     /// 从文件加载；文件不存在时返回默认配置。
@@ -329,12 +499,15 @@ mod tests {
         assert_eq!(cfg.visible_grids().len(), 1);
         let g = &cfg.grids[0];
         assert!(g.visible);
+        assert!(!g.collapsed);
         assert!(g.items.is_empty());
         assert!(g.contains(g.left + 5, g.top + 5));
         assert!(!g.contains(1900, 1000));
         assert_eq!(cfg.theme, "ocean");
         assert_eq!(cfg.language, "zh");
         assert!(cfg.visible);
+        assert_eq!(cfg.opacity, 100);
+        assert!(cfg.notes.is_empty());
     }
 
     #[test]
@@ -398,7 +571,35 @@ mod tests {
     }
 
     #[test]
-    fn toggle_visibility_and_close() {
+    fn sort_items_by_name_kind_and_modified() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = GridConfig::default_grids(0, 0, 1920, 1080);
+        for name in ["zeta.txt", "Alpha.pdf", "beta.pdf"] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, "x").unwrap();
+            cfg.add_item("grid-1", &p.to_string_lossy()).unwrap();
+        }
+        cfg.sort_grid_items("grid-1", ItemSortMode::Name).unwrap();
+        let names = |c: &GridConfig| -> Vec<String> {
+            c.grids[0].items.iter().map(|i| i.name.clone()).collect()
+        };
+        assert_eq!(names(&cfg), vec!["Alpha.pdf", "beta.pdf", "zeta.txt"]);
+
+        cfg.sort_grid_items("grid-1", ItemSortMode::Kind).unwrap();
+        assert_eq!(names(&cfg), vec!["Alpha.pdf", "beta.pdf", "zeta.txt"]);
+
+        assert_eq!(
+            cfg.sort_grid_items("grid-1", ItemSortMode::Modified),
+            Some(3)
+        );
+        assert!(cfg.sort_grid_items("missing", ItemSortMode::Name).is_none());
+        assert_eq!(ItemSortMode::from_code(1), ItemSortMode::Kind);
+        assert_eq!(ItemSortMode::from_code(2), ItemSortMode::Modified);
+        assert_eq!(ItemSortMode::from_code(9), ItemSortMode::Name);
+    }
+
+    #[test]
+    fn toggle_visibility_collapse_and_close() {
         let mut cfg = GridConfig::default_grids(0, 0, 1920, 1080);
         assert_eq!(cfg.set_grid_visible("grid-1", false), Ok(false));
         assert_eq!(cfg.visible_grids().len(), 0);
@@ -408,6 +609,29 @@ mod tests {
             cfg.set_grid_visible("missing", true),
             Err(GridError::NotFound)
         );
+        assert_eq!(cfg.set_grid_collapsed("grid-1", true), Ok(true));
+        assert_eq!(
+            cfg.set_grid_collapsed("missing", true),
+            Err(GridError::NotFound)
+        );
+    }
+
+    #[test]
+    fn notes_crud() {
+        let mut cfg = GridConfig::default_grids(0, 0, 1920, 1080);
+        let a = cfg.create_note((0, 0, 1920, 1080));
+        let b = cfg.create_note((0, 0, 1920, 1080));
+        assert_ne!(a, b);
+        assert_eq!(cfg.notes.len(), 2);
+        assert!(cfg.update_note_text(&a, "hello"));
+        assert_eq!(cfg.notes.iter().find(|n| n.id == a).unwrap().text, "hello");
+        assert!(cfg.update_note_rect(&a, (1, 2, 300, 400)));
+        let n = cfg.notes.iter().find(|n| n.id == a).unwrap();
+        assert_eq!((n.left, n.top, n.right, n.bottom), (1, 2, 300, 400));
+        assert!(cfg.delete_note(&a));
+        assert!(!cfg.delete_note(&a));
+        assert!(!cfg.update_note_text("missing", "x"));
+        assert_eq!(cfg.notes.len(), 1);
     }
 
     #[test]
@@ -418,8 +642,12 @@ mod tests {
         std::fs::write(&file, "x").unwrap();
         let mut cfg = GridConfig::default_grids(0, 0, 1920, 1080);
         cfg.add_item("grid-1", &file.to_string_lossy()).unwrap();
+        cfg.grids[0].collapsed = true;
         cfg.theme = "dark".to_string();
         cfg.language = "en".to_string();
+        cfg.opacity = 60;
+        let note = cfg.create_note((0, 0, 1920, 1080));
+        cfg.update_note_text(&note, "todo");
         cfg.save(&path).unwrap();
         let loaded = GridConfig::load(&path).unwrap();
         assert_eq!(loaded, cfg);
