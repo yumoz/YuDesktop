@@ -75,6 +75,7 @@ unsafe extern "C" {
     // App helpers
     fn yd_desktop_dir(out_path: *mut *mut c_char) -> c_int;
     fn yd_free_string(s: *mut c_char);
+    fn yd_monitor_rects(out_xywh: *mut c_int, capacity: c_int) -> c_int;
     fn yd_init_dpi_awareness();
     fn yd_single_instance_acquire() -> c_int;
     fn yd_run_message_loop() -> c_int;
@@ -252,6 +253,20 @@ pub fn primary_screen_rect() -> Result<(i32, i32, i32, i32), NativeError> {
     }
 }
 
+/// 当前所有活动显示器的矩形列表 (x, y, w, h)，主屏在前。
+pub fn monitor_rects() -> Result<Vec<(i32, i32, i32, i32)>, NativeError> {
+    const MAX_MONITORS: usize = 16;
+    let mut buf = [0i32; 4 * MAX_MONITORS];
+    let n = unsafe { yd_monitor_rects(buf.as_mut_ptr(), MAX_MONITORS as c_int) };
+    if n <= 0 {
+        return Err(NativeError::Win32(-1));
+    }
+    let n = (n as usize).min(MAX_MONITORS);
+    Ok((0..n)
+        .map(|i| (buf[i * 4], buf[i * 4 + 1], buf[i * 4 + 2], buf[i * 4 + 3]))
+        .collect())
+}
+
 /// 格子交互事件（由原生层在拖动/缩放/菜单操作时回调）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GridEvent {
@@ -277,6 +292,7 @@ pub const GRID_EVENT_SORT_ITEMS: i32 = 14;
 pub const GRID_EVENT_SET_THEME: i32 = 15;
 pub const GRID_EVENT_SET_OPACITY: i32 = 16;
 pub const GRID_EVENT_DELETE_GRID: i32 = 17;
+pub const GRID_EVENT_DISPLAY_CHANGED: i32 = 18;
 
 static GRID_CALLBACK: std::sync::atomic::AtomicPtr<()> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());

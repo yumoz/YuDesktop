@@ -84,6 +84,7 @@ YD_API int yd_grid_window_set_music_dir(const char* path);
  *   15  set theme from grid menu (index = theme index)
  *   16  set opacity from grid menu (index = 0..100 percent)
  *   17  delete grid `index`
+ *   18  display configuration changed (monitor added/removed/resized)
  */
 typedef void (*YD_GRID_CALLBACK)(int event, int index, int left, int top, int right, int bottom);
 
@@ -104,6 +105,10 @@ YD_API int yd_grid_window_set_music_dir_callback(YD_GRID_MUSIC_DIR_CALLBACK call
 
 /* Primary monitor rect in physical pixels. */
 YD_API int yd_primary_screen_rect(int* out_x, int* out_y, int* out_w, int* out_h);
+
+/* Active monitors as x,y,w,h quads in virtual-screen physical pixels, primary first.
+ * Writes up to capacity quads and returns the number written. */
+YD_API int yd_monitor_rects(int* out_xywh, int capacity);
 
 /* Get the user's desktop directory (UTF-8, caller frees via yd_free_string). */
 YD_API int yd_desktop_dir(char** out_path);

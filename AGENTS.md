@@ -55,6 +55,7 @@ RUSTFLAGS='-C target-feature=+crt-static' cargo build --release -p yudesktop-app
 ## Grids, notes & settings
 
 - Config + archive data path: **`%LOCALAPPDATA%\YuDesktop`** (`grid.json`, `grids/<grid-id>/`, `CHANGELOG.txt`, `yudesktop.log`) — independent of exe location. Legacy exe-dir `grid.json`/`grids/` is auto-migrated on first run (`store::migrate_legacy_data`, rewrites item path prefixes).
+- Multi-monitor: `yd_monitor_rects` returns active monitor quads (primary first). `GridConfig::fit_to_monitors` / `core::grid::relocate_rect_to_monitors` move grids/notes that have <25% visible area onto the best overlapping (or primary) monitor with a 24px margin (avoids accidental edge-dock). Runs at startup (saves config) and on `GRID_EVENT_DISPLAY_CHANGED` (18); native `WM_DISPLAYCHANGE` rebuilds overlay geometry/canvas (`handle_display_change`, `create_canvas`/`destroy_canvas`) and re-lays out widgets.
 - `GridConfig` (`core/src/grid.rs`): `grids`, `notes`, `theme`, `language` (`"zh"`/`"en"`), `visible` (global overlay switch), `opacity` (0-100 fill opacity percent), `music_dir` (music player folder, empty = unset).
 - `Grid`: `id`, `title`, `left/top/right/bottom` (virtual-screen physical pixels), `visible`, `collapsed`, `items: Vec<GridItem>`.
 - `GridItem`: `name` (display label, `.lnk`/`.exe` stripped), `path` (absolute path; dedup case-insensitive per grid).

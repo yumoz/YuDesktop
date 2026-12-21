@@ -2344,6 +2344,87 @@ void dock_tick() {
     if (!any_dock) KillTimer(g_grid_hwnd, YD_TIMER_DOCK);
 }
 
+void destroy_canvas() {
+    if (g_mem_dc) {
+        if (g_canvas_old) SelectObject(g_mem_dc, g_canvas_old);
+        DeleteDC(g_mem_dc);
+        g_mem_dc = nullptr;
+    }
+    if (g_canvas_bmp) {
+        DeleteObject(g_canvas_bmp);
+        g_canvas_bmp = nullptr;
+    }
+    g_canvas_old = nullptr;
+    g_bits = nullptr;
+}
+
+bool create_canvas(int w, int h) {
+    if (w <= 0 || h <= 0) return false;
+    HDC screen = GetDC(nullptr);
+    if (!screen) return false;
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    g_canvas_bmp = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    g_bits = static_cast<BYTE*>(bits);
+    g_mem_dc = CreateCompatibleDC(screen);
+    if (g_canvas_bmp && g_mem_dc) {
+        g_canvas_old = static_cast<HBITMAP>(SelectObject(g_mem_dc, g_canvas_bmp));
+    }
+    ReleaseDC(nullptr, screen);
+    return g_canvas_bmp != nullptr && g_mem_dc != nullptr && g_bits != nullptr;
+}
+
+/* React to monitor add/remove/resize: rebuild the overlay for the new virtual
+ * screen and let Rust relocate grids/notes that were on a removed monitor. */
+void handle_display_change() {
+    const int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (w <= 0 || h <= 0) return;
+    g_origin_x = x;
+    g_origin_y = y;
+    g_width = w;
+    g_height = h;
+    g_drag_idx = -1;
+    g_widget_drag = 0;
+    g_widget_resize = 0;
+    g_widget_drag_moved = false;
+    g_widget_resize_moved = false;
+    g_guide_v = INT_MIN;
+    g_guide_h = INT_MIN;
+    destroy_canvas();
+    create_canvas(w, h);
+    if (g_grid_hwnd) {
+        SetWindowPos(g_grid_hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (g_music.open) {
+        g_music.dock = 0;
+        g_music.slide = 0.0;
+        g_music.slide_target = 0.0;
+        g_music.leave_tick = 0;
+        layout_music_widget();
+    }
+    if (g_hw.open) {
+        g_hw.dock = 0;
+        g_hw.slide = 0.0;
+        g_hw.slide_target = 0.0;
+        g_hw.leave_tick = 0;
+        layout_hw_widget();
+    }
+    if (g_event_cb) {
+        g_event_cb(18, 0, 0, 0, 0, 0);
+    } else if (g_grid_hwnd) {
+        render();
+    }
+}
+
 LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (msg == WM_YD_RENAME_DONE) {
         finish_inline_rename(wparam != 0);
@@ -3098,6 +3179,9 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             if (g_music.mci_open) music_close_track();
             if (g_grid_hwnd == hwnd) g_grid_hwnd = nullptr;
             return 0;
+        case WM_DISPLAYCHANGE:
+            handle_display_change();
+            return 0;
         default:
             return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
@@ -3208,6 +3292,7 @@ int yd_grid_window_create(void) {
         g_min_w = g_item_cell_w + 2 * g_corner_pad;
         g_min_h = g_title_h + g_item_gap + g_item_cell_h + g_corner_pad;
     }
+    if (screen) ReleaseDC(nullptr, screen);
     g_title_font = CreateFontW(g_font_h, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei");
@@ -3222,19 +3307,7 @@ int yd_grid_window_create(void) {
                               CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei");
     g_cpu_name = read_cpu_name();
 
-    BITMAPINFO bmi = {};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = w;
-    bmi.bmiHeader.biHeight = -h;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    g_canvas_bmp = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    g_bits = static_cast<BYTE*>(bits);
-    g_mem_dc = CreateCompatibleDC(screen);
-    if (g_canvas_bmp) g_canvas_old = static_cast<HBITMAP>(SelectObject(g_mem_dc, g_canvas_bmp));
-    ReleaseDC(nullptr, screen);
+    if (!create_canvas(w, h)) return 0;
 
     /* No WS_EX_TRANSPARENT: WM_NCHITTEST makes grid areas interactive
      * (items clickable, files droppable) and passes the rest through. */
@@ -3268,15 +3341,7 @@ void yd_grid_window_destroy(void) {
         DestroyWindow(g_grid_hwnd);
         g_grid_hwnd = nullptr;
     }
-    if (g_mem_dc) {
-        if (g_canvas_old) SelectObject(g_mem_dc, g_canvas_old);
-        DeleteDC(g_mem_dc);
-        g_mem_dc = nullptr;
-    }
-    if (g_canvas_bmp) {
-        DeleteObject(g_canvas_bmp);
-        g_canvas_bmp = nullptr;
-    }
+    destroy_canvas();
     if (g_title_font) {
         DeleteObject(g_title_font);
         g_title_font = nullptr;
@@ -3293,8 +3358,6 @@ void yd_grid_window_destroy(void) {
         DeleteObject(g_stat_font);
         g_stat_font = nullptr;
     }
-    g_canvas_old = nullptr;
-    g_bits = nullptr;
     g_icons.clear();
     g_grids.clear();
     if (g_music.mci_open) music_close_track();

@@ -359,6 +359,16 @@ impl GridStore {
         Ok(v)
     }
 
+    /// 显示器布局变化后把位于不可用屏幕上的格子/便签移回可用屏幕并保存。
+    /// 返回调整数量。
+    pub fn fit_to_monitors(&mut self, monitors: &[(i32, i32, i32, i32)]) -> Result<usize, String> {
+        let moved = self.config.fit_to_monitors(monitors);
+        if moved > 0 {
+            self.save()?;
+        }
+        Ok(moved)
+    }
+
     /// 设置音乐播放器的音乐目录，返回规范化后的路径文本。
     pub fn set_music_dir(&mut self, dir: &str) -> Result<String, String> {
         let d = dir.trim().to_string();

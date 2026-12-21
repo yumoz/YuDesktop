@@ -11,6 +11,7 @@
 
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 extern "C" {
 
@@ -76,6 +77,45 @@ int yd_run_message_loop(void) {
 
 void yd_quit_message_loop(void) {
     PostQuitMessage(0);
+}
+
+namespace {
+
+struct MonitorEntry {
+    RECT rc;
+    bool primary;
+};
+
+BOOL CALLBACK monitor_rect_proc(HMONITOR mon, HDC, LPRECT, LPARAM lparam) {
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        auto* list = reinterpret_cast<std::vector<MonitorEntry>*>(lparam);
+        list->push_back({mi.rcMonitor, (mi.dwFlags & MONITORINFOF_PRIMARY) != 0});
+    }
+    return TRUE;
+}
+
+}  // namespace
+
+int yd_monitor_rects(int* out_xywh, int capacity) {
+    if (!out_xywh || capacity <= 0) return 0;
+    std::vector<MonitorEntry> list;
+    EnumDisplayMonitors(nullptr, nullptr, monitor_rect_proc, reinterpret_cast<LPARAM>(&list));
+    int n = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool want_primary = pass == 0;
+        for (const auto& m : list) {
+            if (m.primary != want_primary) continue;
+            if (n >= capacity) return n;
+            out_xywh[n * 4 + 0] = m.rc.left;
+            out_xywh[n * 4 + 1] = m.rc.top;
+            out_xywh[n * 4 + 2] = m.rc.right - m.rc.left;
+            out_xywh[n * 4 + 3] = m.rc.bottom - m.rc.top;
+            ++n;
+        }
+    }
+    return n;
 }
 
 namespace {

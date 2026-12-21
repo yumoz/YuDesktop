@@ -482,6 +482,109 @@ impl GridConfig {
     pub fn item_count(&self) -> usize {
         self.grids.iter().map(|g| g.items.len()).sum()
     }
+
+    /// 显示器布局变化后，把位于已断开屏幕上的格子与便签移回可用屏幕。
+    /// 返回调整的数量（位置确实变化的格子/便签数）。
+    pub fn fit_to_monitors(&mut self, monitors: &[(i32, i32, i32, i32)]) -> usize {
+        let mut moved = 0;
+        for g in &mut self.grids {
+            if let Some((l, t, r, b)) =
+                relocate_rect_to_monitors((g.left, g.top, g.right, g.bottom), monitors)
+            {
+                g.left = l;
+                g.top = t;
+                g.right = r;
+                g.bottom = b;
+                moved += 1;
+            }
+        }
+        for n in &mut self.notes {
+            if let Some((l, t, r, b)) =
+                relocate_rect_to_monitors((n.left, n.top, n.right, n.bottom), monitors)
+            {
+                n.left = l;
+                n.top = t;
+                n.right = r;
+                n.bottom = b;
+                moved += 1;
+            }
+        }
+        moved
+    }
+}
+
+fn intersection_area(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> i64 {
+    let w = (a.2.min(b.2) - a.0.max(b.0)).max(0) as i64;
+    let h = (a.3.min(b.3) - a.1.max(b.1)).max(0) as i64;
+    w * h
+}
+
+/// 若 rect 只有不到 1/4 面积位于任何可用显示器内，则把它完整移入与之重叠最多
+/// （无重叠则主屏，即 monitors[0]）的显示器，并保留 24px 边距避免恰好贴边触发停靠隐藏。
+/// 仍在屏幕内时返回 None。
+pub fn relocate_rect_to_monitors(
+    rect: (i32, i32, i32, i32),
+    monitors: &[(i32, i32, i32, i32)],
+) -> Option<(i32, i32, i32, i32)> {
+    if monitors.is_empty() {
+        return None;
+    }
+    let (l, t, r, b) = rect;
+    let mut w = r - l;
+    let mut h = b - t;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let area = w as i64 * h as i64;
+    let mut best: Option<(i64, (i32, i32, i32, i32))> = None;
+    for &m in monitors {
+        if m.2 <= m.0 || m.3 <= m.1 {
+            continue;
+        }
+        let inter = intersection_area(rect, m);
+        if inter > 0 && best.is_none_or(|(a, _)| inter > a) {
+            best = Some((inter, m));
+        }
+    }
+    if let Some((inter, _)) = best {
+        if inter * 4 >= area {
+            return None;
+        }
+    }
+    let (ml, mt, mr, mb) = best.map(|(_, m)| m).unwrap_or(monitors[0]);
+    let mon_w = mr - ml;
+    let mon_h = mb - mt;
+    if mon_w <= 0 || mon_h <= 0 {
+        return None;
+    }
+    if w > mon_w {
+        w = mon_w;
+    }
+    if h > mon_h {
+        h = mon_h;
+    }
+    let mx = if mon_w > w {
+        24.min((mon_w - w) / 2)
+    } else {
+        0
+    };
+    let my = if mon_h > h {
+        24.min((mon_h - h) / 2)
+    } else {
+        0
+    };
+    let min_l = ml + mx;
+    let max_l = (mr - w - mx).max(min_l);
+    let min_t = mt + my;
+    let max_t = (mb - h - my).max(min_t);
+    let nl = l.clamp(min_l, max_l);
+    let nt = t.clamp(min_t, max_t);
+    let next = (nl, nt, nl + w, nt + h);
+    if next == rect {
+        None
+    } else {
+        Some(next)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -672,5 +775,43 @@ mod tests {
         assert!(cut.len() <= 7);
         assert!(s.starts_with(&cut));
         assert_eq!(truncate_utf8("short", 10), "short");
+    }
+
+    #[test]
+    fn relocate_off_screen_rect_to_single_monitor() {
+        let single = [(0, 0, 1920, 1080)];
+        let moved = relocate_rect_to_monitors((2000, 60, 2360, 460), &single).unwrap();
+        assert_eq!((moved.2 - moved.0, moved.3 - moved.1), (360, 400));
+        assert!(moved.0 >= 24 && moved.2 <= 1920 - 24);
+        assert!(moved.1 >= 24 && moved.3 <= 1080 - 24);
+        // 仍在原屏幕内的矩形不移动
+        assert_eq!(
+            relocate_rect_to_monitors((100, 100, 460, 500), &single),
+            None
+        );
+        // 多屏都在时不移动扩展屏上的格子
+        let dual = [(0, 0, 1920, 1080), (1920, 0, 3840, 1080)];
+        assert_eq!(
+            relocate_rect_to_monitors((2000, 60, 2360, 460), &dual),
+            None
+        );
+        // 显示器列表为空时不处理
+        assert_eq!(relocate_rect_to_monitors((2000, 60, 2360, 460), &[]), None);
+    }
+
+    #[test]
+    fn fit_to_monitors_moves_grids_and_notes() {
+        let mut cfg = GridConfig::default_grids(0, 0, 1920, 1080);
+        cfg.grids[0].left = 2000;
+        cfg.grids[0].right = 2360;
+        cfg.notes
+            .push(Note::new("note-off", (2100, 100, 2380, 320)));
+        cfg.notes.push(Note::new("note-on", (100, 100, 300, 250)));
+        let moved = cfg.fit_to_monitors(&[(0, 0, 1920, 1080)]);
+        assert_eq!(moved, 2);
+        assert!(cfg.grids[0].right <= 1920 - 24);
+        assert!(cfg.notes[0].right <= 1920 - 24);
+        assert_eq!((cfg.notes[1].left, cfg.notes[1].top), (100, 100));
+        assert_eq!(cfg.fit_to_monitors(&[(0, 0, 1920, 1080)]), 0);
     }
 }

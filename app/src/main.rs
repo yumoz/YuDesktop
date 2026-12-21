@@ -17,12 +17,13 @@ use yudesktop_core::theme::{self, GridTheme};
 use yudesktop_native as native;
 use yudesktop_native::{
     GridEvent, NoteEvent, SettingsEvent, YdGridItemRef, YdGridRect, YdGridTheme, YdNote,
-    GRID_EVENT_DELETE_GRID, GRID_EVENT_NEW_GRID, GRID_EVENT_NEW_NOTE, GRID_EVENT_OPEN_SETTINGS,
-    GRID_EVENT_RECT_CHANGED, GRID_EVENT_REMOVE_ITEM, GRID_EVENT_SET_OPACITY, GRID_EVENT_SET_THEME,
-    GRID_EVENT_SORT_ITEMS, GRID_EVENT_TOGGLE_COLLAPSE, NOTE_ACTION_DELETE, NOTE_ACTION_RECT,
-    NOTE_ACTION_TEXT, SETTINGS_ACTION_QUIT, SETTINGS_ACTION_SET_AUTOSTART,
-    SETTINGS_ACTION_SET_LANGUAGE, SETTINGS_ACTION_SET_MUSIC_DIR, SETTINGS_ACTION_SET_OPACITY,
-    SETTINGS_ACTION_SET_THEME, SETTINGS_ACTION_TOGGLE_OVERLAY,
+    GRID_EVENT_DELETE_GRID, GRID_EVENT_DISPLAY_CHANGED, GRID_EVENT_NEW_GRID, GRID_EVENT_NEW_NOTE,
+    GRID_EVENT_OPEN_SETTINGS, GRID_EVENT_RECT_CHANGED, GRID_EVENT_REMOVE_ITEM,
+    GRID_EVENT_SET_OPACITY, GRID_EVENT_SET_THEME, GRID_EVENT_SORT_ITEMS,
+    GRID_EVENT_TOGGLE_COLLAPSE, NOTE_ACTION_DELETE, NOTE_ACTION_RECT, NOTE_ACTION_TEXT,
+    SETTINGS_ACTION_QUIT, SETTINGS_ACTION_SET_AUTOSTART, SETTINGS_ACTION_SET_LANGUAGE,
+    SETTINGS_ACTION_SET_MUSIC_DIR, SETTINGS_ACTION_SET_OPACITY, SETTINGS_ACTION_SET_THEME,
+    SETTINGS_ACTION_TOGGLE_OVERLAY,
 };
 
 /// 运行数据目录：`%LOCALAPPDATA%\YuDesktop`（C 盘用户目录，移动 exe 后仍可打开已归档格子）。
@@ -361,6 +362,16 @@ fn main() {
     let store = Arc::new(Mutex::new(GridStore::new(config, path, screen)));
     if let Ok(mut g) = store.lock() {
         g.restore_dir = native::desktop_dir().ok();
+        // 扩展屏/显示器布局变化后，把位于不可用屏幕上的格子与便签移回可用屏幕。
+        if let Ok(monitors) = native::monitor_rects() {
+            match g.fit_to_monitors(&monitors) {
+                Ok(n) if n > 0 => log_line(&format!(
+                    "显示器变化：已将 {n} 个屏幕外格子/便签移回可用屏幕"
+                )),
+                Ok(_) => {}
+                Err(e) => log_line(&format!("屏幕外格子重排失败：{e}")),
+            }
+        }
     }
 
     // 格子覆盖窗口 + 便签窗口
@@ -398,6 +409,25 @@ fn main() {
                             (event.left, event.top, event.right, event.bottom),
                         ) {
                             status = e;
+                        }
+                    }
+                    GRID_EVENT_DISPLAY_CHANGED => {
+                        if let Ok(monitors) = native::monitor_rects() {
+                            match g.fit_to_monitors(&monitors) {
+                                Ok(moved) => {
+                                    refresh_grid(&g);
+                                    refresh_notes(&g);
+                                    if moved > 0 {
+                                        log_line(&format!(
+                                            "显示器变化：已重新摆放 {moved} 个格子/便签"
+                                        ));
+                                    }
+                                }
+                                Err(e) => log_line(&format!("屏幕外格子重排失败：{e}")),
+                            }
+                        } else {
+                            refresh_grid(&g);
+                            refresh_notes(&g);
                         }
                     }
                     GRID_EVENT_DELETE_GRID => {
