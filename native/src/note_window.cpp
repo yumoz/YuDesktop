@@ -12,8 +12,12 @@
 #include <windows.h>
 #include <windowsx.h>
 
+#include <climits>
 #include <string>
 #include <vector>
+
+#include "align.h"
+#include "internal.h"
 
 namespace {
 
@@ -29,6 +33,9 @@ struct NoteWindow {
     HWND hwnd = nullptr;
     HWND edit = nullptr;
     bool suppress = false;
+    bool dragging = false;
+    bool drag_moved = false;
+    POINT drag_offset = {0, 0};
     int left = 0;
     int top = 0;
     int right = 0;
@@ -217,25 +224,104 @@ LRESULT CALLBACK note_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             EndPaint(hwnd, &ps);
             return 0;
         }
-        case WM_NCHITTEST: {
+        case WM_NCHITTEST:
+            /* Manual title dragging (WM_LBUTTONDOWN) so notes can snap-align
+             * with grids and other notes while dragging. */
+            return HTCLIENT;
+        case WM_LBUTTONDOWN: {
             POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-            ScreenToClient(hwnd, &pt);
             RECT rc = {};
             GetClientRect(hwnd, &rc);
-            int th = S(kTitleH96);
-            if (pt.y >= 0 && pt.y < th) {
-                if (pt.x >= rc.right - S(kCloseW96)) return HTCLIENT;
-                return HTCAPTION;
+            const int th = S(kTitleH96);
+            const int cw = S(kCloseW96);
+            if (pt.y >= 0 && pt.y < th && pt.x < rc.right - cw && n) {
+                POINT cur = {0, 0};
+                GetCursorPos(&cur);
+                RECT wr = {};
+                GetWindowRect(hwnd, &wr);
+                n->dragging = true;
+                n->drag_moved = false;
+                n->drag_offset.x = cur.x - wr.left;
+                n->drag_offset.y = cur.y - wr.top;
+                SetCapture(hwnd);
             }
-            return HTCLIENT;
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            if (!n || !n->dragging) break;
+            POINT cur = {0, 0};
+            GetCursorPos(&cur);
+            const int w = n->right - n->left;
+            const int h = n->bottom - n->top;
+            int nl = cur.x - n->drag_offset.x;
+            int nt = cur.y - n->drag_offset.y;
+
+            /* Snap against other notes, grids and the virtual screen. */
+            std::vector<ydalign::Rect> targets;
+            for (const NoteWindow* m : g_notes) {
+                if (!m || m == n) continue;
+                targets.push_back({m->left, m->top, m->right, m->bottom});
+            }
+            int grid_buf[4 * 64] = {0};
+            const int gn = yd_grid_snap_get_grid_rects(grid_buf, 64);
+            for (int i = 0; i < gn; ++i) {
+                ydalign::Rect gr;
+                gr.left = grid_buf[i * 4 + 0];
+                gr.top = grid_buf[i * 4 + 1];
+                gr.right = grid_buf[i * 4 + 2];
+                gr.bottom = grid_buf[i * 4 + 3];
+                targets.push_back(gr);
+            }
+            const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            targets.push_back({vx, vy, vx + vw, vy + vh});
+
+            ydalign::Rect moving = {nl, nt, nl + w, nt + h};
+            const ydalign::Result ar =
+                ydalign::compute(moving, targets.data(), static_cast<int>(targets.size()), S(8));
+            nl += ar.dx;
+            nt += ar.dy;
+            if (nl < vx) nl = vx;
+            if (nt < vy) nt = vy;
+            if (nl + w > vx + vw) nl = vx + vw - w;
+            if (nt + h > vy + vh) nt = vy + vh - h;
+            if (nl != n->left || nt != n->top) {
+                n->left = nl;
+                n->top = nt;
+                n->right = nl + w;
+                n->bottom = nt + h;
+                SetWindowPos(hwnd, nullptr, nl, nt, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                n->drag_moved = true;
+            }
+            if (n->drag_moved) yd_grid_snap_show_guides(ar.guide_v, ar.guide_h);
+            return 0;
         }
         case WM_LBUTTONUP: {
-            POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
             RECT rc = {};
             GetClientRect(hwnd, &rc);
-            int th = S(kTitleH96);
-            if (pt.y >= 0 && pt.y < th && pt.x >= rc.right - S(kCloseW96)) {
+            const int th = S(kTitleH96);
+            const int cw = S(kCloseW96);
+            POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            if (n && n->dragging) {
+                n->dragging = false;
+                ReleaseCapture();
+                yd_grid_snap_show_guides(INT_MIN, INT_MIN);
+                if (n->drag_moved && g_note_cb) {
+                    g_note_cb(n->id.c_str(), 1, n->left, n->top, n->right, n->bottom, nullptr);
+                }
+                return 0;
+            }
+            if (pt.y >= 0 && pt.y < th && pt.x >= rc.right - cw) {
                 if (n && g_note_cb) g_note_cb(n->id.c_str(), 3, 0, 0, 0, 0, nullptr);
+            }
+            return 0;
+        }
+        case WM_CAPTURECHANGED: {
+            if (n && n->dragging) {
+                n->dragging = false;
+                yd_grid_snap_show_guides(INT_MIN, INT_MIN);
             }
             return 0;
         }
@@ -372,6 +458,19 @@ int yd_notes_sync(const YD_NOTE* notes, int count) {
             set_edit_text(n, to_wide(text));
         }
     }
+
+    /* Keep the desktop overlay's copy of note rects fresh for grid drag snapping. */
+    std::vector<int> flat;
+    flat.reserve(g_notes.size() * 4);
+    for (const NoteWindow* n : g_notes) {
+        if (!n || !n->hwnd) continue;
+        flat.push_back(n->left);
+        flat.push_back(n->top);
+        flat.push_back(n->right);
+        flat.push_back(n->bottom);
+    }
+    yd_grid_snap_set_note_rects(flat.empty() ? nullptr : flat.data(),
+                                static_cast<int>(flat.size() / 4));
     return 1;
 }
 

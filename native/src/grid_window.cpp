@@ -18,14 +18,19 @@
 #endif
 #include <windows.h>
 #include <windowsx.h>
+#include <commctrl.h>
 #include <shellapi.h>
 
+#include <climits>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
+
+#include "align.h"
+#include "internal.h"
 
 namespace {
 
@@ -78,6 +83,15 @@ int g_stat_text_h = 26;
 int g_mini_line_h = 17;
 int g_mini_line_gap = 2;
 double g_ui_scale = 1.0;
+int g_align_snap = 8;
+int g_guide_v = INT_MIN; /* vertical guide line, overlay client coords */
+int g_guide_h = INT_MIN; /* horizontal guide line, overlay client coords */
+std::vector<ydalign::Rect> g_note_rects; /* cached note rects, overlay client coords */
+
+/* In-place rename edit box over a grid title. */
+HWND g_rename_edit = nullptr;
+int g_editing_index = -1;
+constexpr UINT WM_YD_RENAME_DONE = WM_APP + 61;
 
 /* Item tile metrics (scaled). */
 int g_icon_px = 40;
@@ -1054,6 +1068,24 @@ void render() {
         }
     }
 
+    /* Alignment guide lines while dragging a grid or note. */
+    if (g_guide_v != INT_MIN && g_guide_v >= 0 && g_guide_v < g_width) {
+        for (int y = 0; y < g_height; ++y) {
+            blend_px_alpha(g_bits, g_width, g_height, g_guide_v, y, 96, 210, 255, 235);
+            if (g_guide_v > 0) {
+                blend_px_alpha(g_bits, g_width, g_height, g_guide_v - 1, y, 96, 210, 255, 90);
+            }
+        }
+    }
+    if (g_guide_h != INT_MIN && g_guide_h >= 0 && g_guide_h < g_height) {
+        for (int x = 0; x < g_width; ++x) {
+            blend_px_alpha(g_bits, g_width, g_height, x, g_guide_h, 96, 210, 255, 235);
+            if (g_guide_h > 0) {
+                blend_px_alpha(g_bits, g_width, g_height, x, g_guide_h - 1, 96, 210, 255, 90);
+            }
+        }
+    }
+
     HDC screen = GetDC(nullptr);
     if (!screen) return;
     POINT src = {0, 0};
@@ -1121,20 +1153,7 @@ bool point_to_client(POINT screen_pt, int* cx, int* cy) {
     return true;
 }
 
-/* ---- modal text input dialog (grid rename) ---- */
-
-int DS(int v) {
-    int r = static_cast<int>(v * g_ui_scale + 0.5);
-    return r > 0 ? r : 1;
-}
-
-struct InputBoxState {
-    HWND hwnd = nullptr;
-    HWND edit = nullptr;
-    std::wstring initial;
-    std::wstring result;
-    bool accepted = false;
-};
+/* ---- in-place grid rename (edit box placed over the title bar) ---- */
 
 std::wstring window_edit_text(HWND edit) {
     if (!edit) return std::wstring();
@@ -1147,120 +1166,68 @@ std::wstring window_edit_text(HWND edit) {
     return buf;
 }
 
-LRESULT CALLBACK input_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
-    InputBoxState* st = reinterpret_cast<InputBoxState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    switch (msg) {
-        case WM_NCCREATE: {
-            CREATESTRUCTW* cs = reinterpret_cast<CREATESTRUCTW*>(lparam);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
-            return TRUE;
-        }
-        case WM_CREATE: {
-            st = reinterpret_cast<InputBoxState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-            if (!st) return -1;
-            st->hwnd = hwnd;
-            HINSTANCE inst = GetModuleHandleW(nullptr);
-            st->edit = CreateWindowExW(
-                0, L"EDIT", st->initial.c_str(), WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
-                DS(14), DS(16), DS(352), DS(26), hwnd,
-                reinterpret_cast<HMENU>(static_cast<INT_PTR>(3)), inst, nullptr);
-            HWND ok = CreateWindowExW(
-                0, L"BUTTON", g_lang == 1 ? L"OK" : L"确定",
-                WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP, DS(206), DS(58), DS(76),
-                DS(28), hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), inst, nullptr);
-            HWND cancel = CreateWindowExW(
-                0, L"BUTTON", g_lang == 1 ? L"Cancel" : L"取消",
-                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP, DS(290), DS(58), DS(76),
-                DS(28), hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), inst,
-                nullptr);
-            if (g_item_font) {
-                SendMessageW(st->edit, WM_SETFONT, reinterpret_cast<WPARAM>(g_item_font), TRUE);
-                SendMessageW(ok, WM_SETFONT, reinterpret_cast<WPARAM>(g_item_font), TRUE);
-                SendMessageW(cancel, WM_SETFONT, reinterpret_cast<WPARAM>(g_item_font), TRUE);
-            }
-            SetFocus(st->edit);
-            SendMessageW(st->edit, EM_SETSEL, 0, -1);
+LRESULT CALLBACK rename_edit_subclass(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam,
+                                      UINT_PTR, DWORD_PTR) {
+    if (msg == WM_KEYDOWN) {
+        if (wparam == VK_RETURN) {
+            PostMessageW(g_grid_hwnd, WM_YD_RENAME_DONE, 1, 0);
             return 0;
         }
-        case WM_COMMAND: {
-            const int id = LOWORD(wparam);
-            if (id == IDOK) {
-                if (st && st->edit) {
-                    st->result = window_edit_text(st->edit);
-                    st->accepted = true;
-                }
-                DestroyWindow(hwnd);
-            } else if (id == IDCANCEL) {
-                DestroyWindow(hwnd);
-            }
+        if (wparam == VK_ESCAPE) {
+            PostMessageW(g_grid_hwnd, WM_YD_RENAME_DONE, 0, 0);
             return 0;
         }
-        case WM_CLOSE:
-            DestroyWindow(hwnd);
-            return 0;
-        case WM_DESTROY:
-            if (st) st->hwnd = nullptr;
-            return 0;
-        default:
-            break;
+    } else if (msg == WM_KILLFOCUS) {
+        PostMessageW(g_grid_hwnd, WM_YD_RENAME_DONE, 1, 0);
     }
-    return DefWindowProcW(hwnd, msg, wparam, lparam);
+    return DefSubclassProc(hwnd, msg, wparam, lparam);
 }
 
-bool ask_text(HWND owner, const std::wstring& title, const std::wstring& initial,
-              std::string& out_utf8) {
-    static bool registered = false;
-    HINSTANCE inst = GetModuleHandleW(nullptr);
-    if (!registered) {
-        WNDCLASSW wc = {};
-        wc.lpfnWndProc = input_proc;
-        wc.hInstance = inst;
-        wc.lpszClassName = L"YuDesktopInputBox";
-        wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
-        RegisterClassW(&wc);
-        registered = true;
-    }
-    InputBoxState st;
-    st.initial = initial;
-    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-    RECT rc = {0, 0, DS(380), DS(102)};
-    AdjustWindowRectEx(&rc, style, FALSE, 0);
-    const int w = rc.right - rc.left;
-    const int h = rc.bottom - rc.top;
-    int x = 0, y = 0;
-    if (owner && IsWindow(owner)) {
-        RECT orc = {};
-        GetWindowRect(owner, &orc);
-        x = orc.left + ((orc.right - orc.left) - w) / 2;
-        y = orc.top + ((orc.bottom - orc.top) - h) / 2;
-    } else {
-        x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
-        y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
-    }
-    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"YuDesktopInputBox", title.c_str(), style, x,
-                                y, w, h, owner, nullptr, inst, &st);
-    if (!hwnd) return false;
-    if (owner && IsWindow(owner)) EnableWindow(owner, FALSE);
-    ShowWindow(hwnd, SW_SHOW);
-    SetForegroundWindow(hwnd);
-    if (st.edit) {
-        SetFocus(st.edit);
-        SendMessageW(st.edit, EM_SETSEL, 0, -1);
-    }
-    MSG msg;
-    while (IsWindow(hwnd) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (!IsDialogMessageW(hwnd, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+void finish_inline_rename(bool accept) {
+    if (!g_rename_edit) return;
+    HWND edit = g_rename_edit;
+    const int idx = g_editing_index;
+    std::string new_title;
+    if (accept) new_title = wide_to_utf8(window_edit_text(edit));
+    g_rename_edit = nullptr;
+    g_editing_index = -1;
+    RemoveWindowSubclass(edit, rename_edit_subclass, 1);
+    DestroyWindow(edit);
+    if (accept && idx >= 0 && idx < static_cast<int>(g_grids.size()) && g_rename_cb) {
+        if (!new_title.empty() && new_title != g_grids[static_cast<size_t>(idx)].title) {
+            g_rename_cb(idx, new_title.c_str());
+            return;
         }
     }
-    if (owner && IsWindow(owner)) {
-        EnableWindow(owner, TRUE);
-        SetForegroundWindow(owner);
-    }
-    if (st.accepted) out_utf8 = wide_to_utf8(st.result);
-    return st.accepted;
+    if (g_grid_hwnd) render();
+}
+
+void begin_inline_rename(int index) {
+    if (g_rename_edit) return;
+    if (index < 0 || index >= static_cast<int>(g_grids.size())) return;
+    const GridRect& g = g_grids[static_cast<size_t>(index)];
+    if (g.slide > 0.05) return;
+    int l, t, r, b;
+    display_rect(g, &l, &t, &r, &b);
+    const int x = l + g_title_btn_w + 2;
+    const int w = (r - l) - 2 * g_title_btn_w - 4;
+    if (w < 50) return;
+    const int y = t + 2;
+    int h = g_title_h - 4;
+    if (h < 14) h = 14;
+    std::wstring title = utf8_to_wide(g.title);
+    HWND edit = CreateWindowExW(
+        WS_EX_TOOLWINDOW, L"EDIT", title.c_str(),
+        WS_POPUP | WS_VISIBLE | ES_AUTOHSCROLL | WS_BORDER, x + g_origin_x, y + g_origin_y, w, h,
+        nullptr, nullptr, g_instance, nullptr);
+    if (!edit) return;
+    SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(g_title_font), TRUE);
+    SendMessageW(edit, EM_SETSEL, 0, -1);
+    SetWindowSubclass(edit, rename_edit_subclass, 1, 0);
+    g_rename_edit = edit;
+    g_editing_index = index;
+    SetForegroundWindow(edit);
+    SetFocus(edit);
 }
 
 void show_grid_menu(int index, int item, POINT cursor) {
@@ -1349,17 +1316,9 @@ void show_grid_menu(int index, int item, POINT cursor) {
         case 6:
             g_event_cb(3, index, 0, 0, 0, 0);
             break;
-        case 7: {
-            if (index < 0 || index >= static_cast<int>(g_grids.size()) || !g_rename_cb) break;
-            std::wstring cur = utf8_to_wide(g_grids[static_cast<size_t>(index)].title);
-            std::string new_title;
-            if (ask_text(g_grid_hwnd, en ? L"Rename grid" : L"重命名格子", cur, new_title)) {
-                if (!new_title.empty() && new_title != g_grids[static_cast<size_t>(index)].title) {
-                    g_rename_cb(index, new_title.c_str());
-                }
-            }
+        case 7:
+            begin_inline_rename(index);
             break;
-        }
         case 31:
             g_event_cb(14, index, 0, 0, 0, 0);
             break;
@@ -1457,6 +1416,10 @@ void dock_tick() {
 }
 
 LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (msg == WM_YD_RENAME_DONE) {
+        finish_inline_rename(wparam != 0);
+        return 0;
+    }
     switch (msg) {
         case WM_ERASEBKGND:
             return 1;
@@ -1536,6 +1499,7 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             break;
         }
         case WM_LBUTTONDOWN: {
+            if (g_rename_edit) finish_inline_rename(true);
             POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
             int idx = -1, flags = 0;
             int zone = classify(pt.x, pt.y, &idx, &flags);
@@ -1582,6 +1546,14 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                         launch_path(g.items[static_cast<size_t>(ii)].path);
                     }
                 }
+            } else if (zone == ZONE_DRAG && idx >= 0 &&
+                       idx < static_cast<int>(g_grids.size())) {
+                int l, t, r, b;
+                display_rect(g_grids[static_cast<size_t>(idx)], &l, &t, &r, &b);
+                if (pt.y >= t && pt.y < t + g_title_h && pt.x >= l + g_title_btn_w &&
+                    pt.x < r - g_title_btn_w) {
+                    begin_inline_rename(idx);
+                }
             }
             return 0;
         }
@@ -1615,11 +1587,37 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                 const int h = g_drag_start_rect.bottom - g_drag_start_rect.top;
                 const int max_x = std::max(0, g_width - w);
                 const int max_y = std::max(0, g_height - h);
-                g.left = std::clamp(g_drag_start_rect.left + dx, 0, max_x);
-                g.top = std::clamp(g_drag_start_rect.top + dy, 0, max_y);
-                g.right = g.left + w;
-                g.bottom = g.top + h;
+                int nl = std::clamp(g_drag_start_rect.left + dx, 0, max_x);
+                int nt = std::clamp(g_drag_start_rect.top + dy, 0, max_y);
+
+                /* Alignment snap against other grids, notes and monitor bounds. */
+                std::vector<ydalign::Rect> targets;
+                targets.reserve(g_grids.size() + g_note_rects.size() + 1);
+                for (int ti = 0; ti < static_cast<int>(g_grids.size()); ++ti) {
+                    if (ti == g_drag_idx) continue;
+                    int tl, tt, tr, tb;
+                    display_rect(g_grids[static_cast<size_t>(ti)], &tl, &tt, &tr, &tb);
+                    targets.push_back({tl, tt, tr, tb});
+                }
+                for (const auto& nr : g_note_rects) targets.push_back(nr);
+                const MonRect mon = monitor_for_rect(g);
+                targets.push_back({mon.l, mon.t, mon.r, mon.b});
+                ydalign::Rect moving = {nl, nt, nl + w, nt + h};
+                ydalign::Result ar = ydalign::compute(
+                    moving, targets.data(), static_cast<int>(targets.size()), g_align_snap);
+                if (ar.dx != 0 || ar.dy != 0) {
+                    nl = std::clamp(nl + ar.dx, 0, max_x);
+                    nt = std::clamp(nt + ar.dy, 0, max_y);
+                }
+                g_guide_v = ar.guide_v;
+                g_guide_h = ar.guide_h;
+                g.left = nl;
+                g.top = nt;
+                g.right = nl + w;
+                g.bottom = nt + h;
             } else {
+                g_guide_v = INT_MIN;
+                g_guide_h = INT_MIN;
                 g.left = g_drag_start_rect.left;
                 g.top = g_drag_start_rect.top;
                 g.right = g_drag_start_rect.right;
@@ -1652,10 +1650,13 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         case WM_LBUTTONUP: {
             if (g_drag_idx < 0) break;
             ReleaseCapture();
+            g_guide_v = INT_MIN;
+            g_guide_h = INT_MIN;
             const int idx = g_drag_idx;
             g_drag_idx = -1;
             if (idx < 0 || idx >= static_cast<int>(g_grids.size())) return 0;
             if (!g_drag_moved) {
+                render();
                 return 0;
             }
             GridRect& g = g_grids[static_cast<size_t>(idx)];
@@ -1682,6 +1683,7 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             return 0;
         }
         case WM_RBUTTONUP: {
+            if (g_rename_edit) finish_inline_rename(true);
             POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
             int idx = -1, flags = 0;
             int zone = classify(pt.x, pt.y, &idx, &flags);
@@ -1726,6 +1728,45 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
 }
 
 }  // namespace
+
+void yd_grid_snap_set_note_rects(const int* flat_screen_rects, int count) {
+    g_note_rects.clear();
+    if (!flat_screen_rects || count <= 0) return;
+    g_note_rects.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        ydalign::Rect r;
+        r.left = flat_screen_rects[i * 4 + 0] - g_origin_x;
+        r.top = flat_screen_rects[i * 4 + 1] - g_origin_y;
+        r.right = flat_screen_rects[i * 4 + 2] - g_origin_x;
+        r.bottom = flat_screen_rects[i * 4 + 3] - g_origin_y;
+        g_note_rects.push_back(r);
+    }
+}
+
+int yd_grid_snap_get_grid_rects(int* flat_screen_rects, int capacity) {
+    if (!flat_screen_rects || capacity <= 0) return 0;
+    int n = 0;
+    for (const auto& g : g_grids) {
+        if (n >= capacity) break;
+        int l, t, r, b;
+        display_rect(g, &l, &t, &r, &b);
+        flat_screen_rects[n * 4 + 0] = l + g_origin_x;
+        flat_screen_rects[n * 4 + 1] = t + g_origin_y;
+        flat_screen_rects[n * 4 + 2] = r + g_origin_x;
+        flat_screen_rects[n * 4 + 3] = b + g_origin_y;
+        ++n;
+    }
+    return n;
+}
+
+void yd_grid_snap_show_guides(int guide_v_screen, int guide_h_screen) {
+    const int gv = (guide_v_screen == INT_MIN) ? INT_MIN : guide_v_screen - g_origin_x;
+    const int gh = (guide_h_screen == INT_MIN) ? INT_MIN : guide_h_screen - g_origin_y;
+    if (gv == g_guide_v && gh == g_guide_h) return;
+    g_guide_v = gv;
+    g_guide_h = gh;
+    if (g_grid_hwnd) render();
+}
 
 extern "C" {
 
@@ -1783,6 +1824,7 @@ int yd_grid_window_create(void) {
         g_stat_text_h = sc(26);
         g_mini_line_h = sc(17);
         g_mini_line_gap = sc(2);
+        g_align_snap = sc(8);
     }
     g_title_font = CreateFontW(g_font_h, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
@@ -1834,6 +1876,12 @@ int yd_grid_window_create(void) {
 }
 
 void yd_grid_window_destroy(void) {
+    if (g_rename_edit) {
+        RemoveWindowSubclass(g_rename_edit, rename_edit_subclass, 1);
+        DestroyWindow(g_rename_edit);
+        g_rename_edit = nullptr;
+        g_editing_index = -1;
+    }
     if (g_grid_hwnd) {
         DestroyWindow(g_grid_hwnd);
         g_grid_hwnd = nullptr;
@@ -1874,6 +1922,8 @@ int yd_grid_window_set_rects(const YD_GRID_RECT* rects, int count) {
     g_grids.clear();
     g_hover_grid = -1;
     g_hover_item = -1;
+    g_guide_v = INT_MIN;
+    g_guide_h = INT_MIN;
     if (rects && count > 0) {
         for (int i = 0; i < count; ++i) {
             GridRect g = {};

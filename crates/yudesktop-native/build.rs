@@ -8,6 +8,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../../native/src/grid_window.cpp");
     println!("cargo:rerun-if-changed=../../native/src/settings_window.cpp");
     println!("cargo:rerun-if-changed=../../native/src/note_window.cpp");
+    println!("cargo:rerun-if-changed=../../native/src/align.h");
+    println!("cargo:rerun-if-changed=../../native/src/internal.h");
 
     let mut build = cc::Build::new();
     build
