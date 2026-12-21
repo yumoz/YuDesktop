@@ -1,30 +1,27 @@
 //! 用 cc crate 调用 MSVC 编译 C++ 原生库，避免手工配置 vcvars64.bat。
 //!
 //! 输出为静态库（lib），Rust 侧直接链接；这样无需分发 DLL，也规避 DLL 搜索路径问题。
-//! 若将来需要运行时可替换的 DLL，可改为 crate-type="cdylib" + libloading。
 
 fn main() {
     println!("cargo:rerun-if-changed=../../native/include/yudesktop_native.h");
     println!("cargo:rerun-if-changed=../../native/src/yudesktop_native.cpp");
-    println!("cargo:rerun-if-changed=../../native/src/desktop_icons.cpp");
     println!("cargo:rerun-if-changed=../../native/src/grid_window.cpp");
-    println!("cargo:rerun-if-changed=../../native/src/context_menu.cpp");
-    println!("cargo:rerun-if-changed=../../native/src/pet_window.cpp");
+    println!("cargo:rerun-if-changed=../../native/src/settings_window.cpp");
 
     let mut build = cc::Build::new();
     build
         .cpp(true)
         .include("../../native/include")
         .file("../../native/src/yudesktop_native.cpp")
-        .file("../../native/src/desktop_icons.cpp")
         .file("../../native/src/grid_window.cpp")
-        .file("../../native/src/context_menu.cpp")
-        .file("../../native/src/pet_window.cpp")
+        .file("../../native/src/settings_window.cpp")
         .warnings(false);
 
-    // std::filesystem 需要 C++17；MSVC 默认 C++14。
+    // MSVC 默认 C++14，显式指定 C++17。
+    // /utf-8 保证源码里的中文菜单字符串按 UTF-8 解析。
     if build.get_compiler().is_like_msvc() {
         build.flag_if_supported("/std:c++17");
+        build.flag_if_supported("/utf-8");
     } else {
         build.flag_if_supported("-std=c++17");
     }
@@ -58,11 +55,10 @@ fn main() {
 
     build.compile("yudesktop_native");
 
-    // Windows Shell API
+    // Windows Shell / GDI / Common Dialog API
     println!("cargo:rustc-link-lib=shell32");
     println!("cargo:rustc-link-lib=ole32");
-    println!("cargo:rustc-link-lib=uuid");
     println!("cargo:rustc-link-lib=user32");
     println!("cargo:rustc-link-lib=gdi32");
-    println!("cargo:rustc-link-lib=comctl32");
+    println!("cargo:rustc-link-lib=comdlg32");
 }

@@ -1,14 +1,27 @@
 /*
  * YuDesktop grid overlay window.
- * Transparent topmost window that draws grid rectangles only; mouse passes through.
- * Real desktop icons are NOT hidden -- they stay fully interactive.
+ * Per-pixel-alpha layered window that draws translucent grid boxes with
+ * their items (shell icons + clipped labels).
+ *
+ * Each grid is a self-contained desktop container:
+ *   - drag the title strip to move, drag edges/corners to resize
+ *   - double-click an item to launch it (ShellExecute)
+ *   - drop files / shortcuts / folders onto a grid to add them
+ *   - right-click for new grid / remove item / open settings / hide grid
+ *   - docked to a monitor edge: collapses to a handle when the pointer leaves
  */
 
 #include "yudesktop_native.h"
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
+#include <windowsx.h>
+#include <shellapi.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -17,135 +30,1401 @@ namespace {
 
 HWND g_grid_hwnd = nullptr;
 HINSTANCE g_instance = nullptr;
+int g_origin_x = 0;
+int g_origin_y = 0;
+int g_width = 0;
+int g_height = 0;
 
-struct GridRect {
-    int left;
-    int top;
-    int right;
-    int bottom;
-    char title[128];
+int g_lang = 0;
+YD_GRID_CALLBACK g_event_cb = nullptr;
+YD_GRID_DROP_CALLBACK g_drop_cb = nullptr;
+
+YD_GRID_THEME g_theme = {90, 140, 220, 34, 110, 165, 240, 185, 245, 249, 255, 245,
+                         245, 249, 255, 235, 150, 195, 255, 62};
+
+/* Persistent 32bpp DIB canvas used for UpdateLayeredWindow. */
+HDC g_mem_dc = nullptr;
+HBITMAP g_canvas_bmp = nullptr;
+HBITMAP g_canvas_old = nullptr;
+BYTE* g_bits = nullptr;
+
+/* Base sizes at 96 DPI; scaled once at window creation (physical pixels). */
+int g_title_h = 26;
+int g_edge = 6;
+int g_min_w = 140;
+int g_min_h = 90;
+int g_font_h = -14;
+int g_item_font_h = -12;
+int g_pad_x = 8;
+int g_pad_y = 5;
+double g_radius = 14.0;
+int g_handle_w = 10;
+int g_handle_h = 10;
+int g_dock_snap = 14;
+int g_move_slop = 3;
+int g_handle_grip = 4;
+int g_handle_grip_len = 26;
+int g_dock_delay_ms = 450;
+
+/* Item tile metrics (scaled). */
+int g_icon_px = 40;
+int g_item_cell_w = 82;
+int g_item_cell_h = 72;
+int g_item_gap = 4;
+int g_label_h = 17;
+int g_corner_pad = 6;
+
+HFONT g_title_font = nullptr;
+HFONT g_item_font = nullptr;
+
+constexpr UINT_PTR YD_TIMER_DOCK = 1;
+
+struct GridItem {
+    std::string name;
+    std::string path;
 };
 
+struct GridRect {
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+    char title[128] = {};
+    std::vector<GridItem> items;
+    /* Runtime-only docking state (never written back to grid.json). */
+    int dock = 0;             /* 0 none, 1 left, 2 right, 3 top, 4 bottom */
+    double slide = 0.0;       /* 0 expanded .. 1 collapsed to handle strip */
+    double slide_target = 0.0;
+    DWORD leave_tick = 0;
+};
+
+/* Stored in client coordinates of the overlay window (virtual screen origin
+ * subtracted); converted back when reporting to Rust. */
 std::vector<GridRect> g_grids;
 
-/* Window procedure: paint grid rectangles, no mouse interaction. */
-LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
-    switch (msg) {
-        case WM_PAINT: {
-            PAINTSTRUCT ps;
-            HDC hdc = BeginPaint(hwnd, &ps);
+/* Hover state for item highlight. */
+int g_hover_grid = -1;
+int g_hover_item = -1;
 
-            for (const auto& g : g_grids) {
-                RECT rc = {g.left, g.top, g.right, g.bottom};
+/* ---- interaction state ---- */
+enum Zone {
+    ZONE_NONE = 0,
+    ZONE_DRAG,
+    ZONE_RESIZE,
+    ZONE_INTERIOR,
+};
 
-                /* Semi-transparent fill (hatch brush over transparent window) */
-                HBRUSH brush = CreateHatchBrush(HS_DIAGCROSS, RGB(120, 160, 220));
-                HBRUSH old_brush = static_cast<HBRUSH>(SelectObject(hdc, brush));
-                SetBkMode(hdc, TRANSPARENT);
-                FillRect(hdc, &rc, brush);
-                SelectObject(hdc, old_brush);
-                DeleteObject(brush);
+int g_drag_idx = -1;
+int g_drag_mode = 0;     /* ZONE_DRAG or ZONE_RESIZE */
+int g_resize_flags = 0;  /* bit0 left, bit1 right, bit2 top, bit3 bottom */
+POINT g_drag_start = {0, 0};
+GridRect g_drag_start_rect = {};
+bool g_drag_moved = false;
 
-                /* Border */
-                HPEN pen = CreatePen(PS_SOLID, 2, RGB(80, 130, 200));
-                HPEN old_pen = static_cast<HPEN>(SelectObject(hdc, pen));
-                Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
-                SelectObject(hdc, old_pen);
-                DeleteObject(pen);
+/* ---- string helpers ---- */
 
-                /* Title */
-                SetTextColor(hdc, RGB(40, 80, 140));
-                TextOutA(hdc, rc.left + 8, rc.top + 6, g.title, static_cast<int>(std::strlen(g.title)));
+std::wstring utf8_to_wide(const std::string& utf8) {
+    if (utf8.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
+    if (n <= 1) return std::wstring();
+    std::wstring w(static_cast<size_t>(n - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, w.data(), n);
+    return w;
+}
+
+std::string wide_to_utf8(const std::wstring& wide) {
+    if (wide.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return std::string();
+    std::string s(static_cast<size_t>(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), -1, s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+/* ---- 32bpp premultiplied canvas helpers ---- */
+
+void blend_px_alpha(BYTE* bits, int w, int h, int x, int y, int cr, int cg, int cb,
+                    int a8) {
+    if (x < 0 || y < 0 || x >= w || y >= h || a8 <= 0) return;
+    if (a8 > 255) a8 = 255;
+    BYTE* p = bits + (static_cast<size_t>(y) * w + x) * 4;
+    const int inv = 255 - a8;
+    const int sr = (cr * a8 + 127) / 255;
+    const int sg = (cg * a8 + 127) / 255;
+    const int sb = (cb * a8 + 127) / 255;
+    p[0] = static_cast<BYTE>(std::min(255, sb + p[0] * inv / 255));
+    p[1] = static_cast<BYTE>(std::min(255, sg + p[1] * inv / 255));
+    p[2] = static_cast<BYTE>(std::min(255, sr + p[2] * inv / 255));
+    p[3] = static_cast<BYTE>(std::min(255, a8 + p[3] * inv / 255));
+}
+
+/* Signed distance from point (px, py) to a rounded rectangle. Negative inside. */
+double round_rect_sdf(double px, double py, double l, double t, double r, double b,
+                      double rad) {
+    const double hx = (r - l) * 0.5;
+    const double hy = (b - t) * 0.5;
+    const double cx = l + hx;
+    const double cy = t + hy;
+    const double qx = std::fabs(px - cx) - (hx - rad);
+    const double qy = std::fabs(py - cy) - (hy - rad);
+    const double ax = qx > 0 ? qx : 0;
+    const double ay = qy > 0 ? qy : 0;
+    const double outside = std::sqrt(ax * ax + ay * ay);
+    const double inside = std::min(std::max(qx, qy), 0.0);
+    return outside + inside - rad;
+}
+
+double clamp_radius(double rad, int l, int t, int r, int b) {
+    const double max_r = std::min((r - l) * 0.5, (b - t) * 0.5);
+    if (max_r <= 0) return 0;
+    return std::clamp(rad, 0.0, max_r);
+}
+
+void fill_round_rect(BYTE* bits, int w, int h, int l, int t, int r, int b, double rad,
+                     int cr, int cg, int cb, int ca) {
+    if (r <= l || b <= t || ca <= 0) return;
+    rad = clamp_radius(rad, l, t, r, b);
+    const int x0 = std::max(0, l - 1);
+    const int x1 = std::min(w, r + 1);
+    const int y0 = std::max(0, t - 1);
+    const int y1 = std::min(h, b + 1);
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            const double d = round_rect_sdf(x + 0.5, y + 0.5, l, t, r, b, rad);
+            const double cov = std::clamp(0.5 - d, 0.0, 1.0);
+            if (cov <= 0.0) continue;
+            const int a8 = static_cast<int>(ca * cov + 0.5);
+            blend_px_alpha(bits, w, h, x, y, cr, cg, cb, a8);
+        }
+    }
+}
+
+void stroke_round_rect(BYTE* bits, int w, int h, int l, int t, int r, int b, double rad,
+                       double thickness, int cr, int cg, int cb, int ca) {
+    if (r <= l || b <= t || ca <= 0 || thickness <= 0) return;
+    rad = clamp_radius(rad, l, t, r, b);
+    const int x0 = std::max(0, l - 1);
+    const int x1 = std::min(w, r + 1);
+    const int y0 = std::max(0, t - 1);
+    const int y1 = std::min(h, b + 1);
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            const double d = round_rect_sdf(x + 0.5, y + 0.5, l, t, r, b, rad);
+            const double outer = std::clamp(0.5 - d, 0.0, 1.0);
+            if (outer <= 0.0) continue;
+            const double inner = std::clamp(0.5 + d + thickness, 0.0, 1.0);
+            const double cov = outer * (1.0 - inner);
+            if (cov <= 0.0) continue;
+            const int a8 = static_cast<int>(ca * cov + 0.5);
+            blend_px_alpha(bits, w, h, x, y, cr, cg, cb, a8);
+        }
+    }
+}
+
+/* Draw a UTF-8 string with ellipsis via GDI into a temp DIB, then blend the
+ * glyph coverage into the premultiplied canvas. */
+void draw_text_clipped(BYTE* bits, int w, int h, int x0, int y0, const char* utf8,
+                       int cr, int cg, int cb, int ca, int max_w, int text_h,
+                       bool center, HFONT font) {
+    if (!utf8 || !*utf8 || max_w <= 2 || text_h <= 2 || ca <= 0) return;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, nullptr, 0);
+    if (wlen <= 1) return;
+    std::wstring text(static_cast<size_t>(wlen), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, text.data(), wlen);
+    text.resize(static_cast<size_t>(wlen - 1));
+
+    HDC screen = GetDC(nullptr);
+    if (!screen) return;
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = max_w;
+    bmi.bmiHeader.biHeight = -text_h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* tmp_bits = nullptr;
+    HBITMAP tmp_bmp = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &tmp_bits, nullptr, 0);
+    if (!tmp_bmp) {
+        ReleaseDC(nullptr, screen);
+        return;
+    }
+    HDC tmp_dc = CreateCompatibleDC(screen);
+    HBITMAP old_bmp = static_cast<HBITMAP>(SelectObject(tmp_dc, tmp_bmp));
+    std::memset(tmp_bits, 0, static_cast<size_t>(max_w) * text_h * 4);
+
+    HFONT use_font = font ? font : g_title_font;
+    HFONT old_font = static_cast<HFONT>(SelectObject(tmp_dc, use_font));
+    SetBkMode(tmp_dc, TRANSPARENT);
+    SetTextColor(tmp_dc, RGB(255, 255, 255));
+    RECT rc = {0, 0, max_w, text_h};
+    UINT flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX |
+                 (center ? DT_CENTER : DT_LEFT);
+    DrawTextW(tmp_dc, text.c_str(), static_cast<int>(text.size()), &rc, flags);
+
+    BYTE* src = static_cast<BYTE*>(tmp_bits);
+    for (int y = 0; y < text_h; ++y) {
+        for (int x = 0; x < max_w; ++x) {
+            const int tx = x + x0;
+            const int ty = y + y0;
+            if (tx < 0 || ty < 0 || tx >= w || ty >= h) continue;
+            BYTE* p = src + (static_cast<size_t>(y) * max_w + x) * 4;
+            int cov = p[0] > p[1] ? p[0] : p[1];
+            if (p[2] > cov) cov = p[2];
+            if (cov == 0) continue;
+            const int a8 = cov * ca / 255;
+            if (a8 > 0) blend_px_alpha(bits, w, h, tx, ty, cr, cg, cb, a8);
+        }
+    }
+
+    SelectObject(tmp_dc, old_font);
+    SelectObject(tmp_dc, old_bmp);
+    DeleteDC(tmp_dc);
+    DeleteObject(tmp_bmp);
+    ReleaseDC(nullptr, screen);
+}
+
+/* ---- icon cache (straight RGBA) ---- */
+
+struct IconEntry {
+    std::string path;
+    int px = 0;
+    std::vector<BYTE> rgba;
+};
+
+std::vector<IconEntry> g_icons;
+
+int clamp_byte(double v) {
+    if (v <= 0.0) return 0;
+    if (v >= 255.0) return 255;
+    return static_cast<int>(v + 0.5);
+}
+
+bool extract_icon_rgba(HICON hicon, int target, std::vector<BYTE>& out) {
+    out.clear();
+    if (!hicon || target <= 0) return false;
+    ICONINFO ii = {};
+    if (!GetIconInfo(hicon, &ii)) return false;
+
+    int sw = 0, sh = 0;
+    std::vector<BYTE> color;
+    std::vector<BYTE> mask;
+    bool has_alpha = false;
+
+    HDC dc = GetDC(nullptr);
+    if (ii.hbmColor) {
+        BITMAP bm = {};
+        if (GetObjectW(ii.hbmColor, sizeof(bm), &bm) && bm.bmWidth > 0 && bm.bmHeight > 0) {
+            sw = bm.bmWidth;
+            sh = bm.bmHeight;
+            BITMAPINFO bmi = {};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = sw;
+            bmi.bmiHeader.biHeight = -sh;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            color.resize(static_cast<size_t>(sw) * sh * 4);
+            if (GetDIBits(dc, ii.hbmColor, 0, static_cast<UINT>(sh), color.data(), &bmi,
+                          DIB_RGB_COLORS) == 0) {
+                color.clear();
+            }
+            for (size_t i = 3; i < color.size(); i += 4) {
+                if (color[i] != 0) {
+                    has_alpha = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (ii.hbmMask && sw > 0 && sh > 0) {
+        BITMAPINFO bmi = {};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = sw;
+        bmi.bmiHeader.biHeight = -sh;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        mask.resize(static_cast<size_t>(sw) * sh * 4);
+        if (GetDIBits(dc, ii.hbmMask, 0, static_cast<UINT>(sh), mask.data(), &bmi,
+                      DIB_RGB_COLORS) == 0) {
+            mask.clear();
+        }
+    }
+    if (dc) ReleaseDC(nullptr, dc);
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+
+    if (sw <= 0 || sh <= 0 || color.empty()) return false;
+
+    /* Build straight RGBA source from the BGRA color bitmap (+ mask fallback). */
+    std::vector<BYTE> src(static_cast<size_t>(sw) * sh * 4, 0);
+    for (int y = 0; y < sh; ++y) {
+        for (int x = 0; x < sw; ++x) {
+            const size_t si = (static_cast<size_t>(y) * sw + x) * 4;
+            const BYTE b = color[si];
+            const BYTE g = color[si + 1];
+            const BYTE r = color[si + 2];
+            BYTE a = color[si + 3];
+            if (!has_alpha) {
+                bool transparent = false;
+                if (si < mask.size()) transparent = mask[si] != 0;
+                a = transparent ? 0 : 255;
+            }
+            BYTE* d = &src[si];
+            d[0] = r;
+            d[1] = g;
+            d[2] = b;
+            d[3] = a;
+        }
+    }
+
+    /* Bilinear scale (premultiplied sampling) to the requested tile size. */
+    out.assign(static_cast<size_t>(target) * target * 4, 0);
+    for (int ty = 0; ty < target; ++ty) {
+        const double sy = (ty + 0.5) * sh / target - 0.5;
+        int y0 = static_cast<int>(std::floor(sy));
+        double fy = sy - y0;
+        if (y0 < 0) {
+            y0 = 0;
+            fy = 0.0;
+        }
+        int y1 = y0 + 1;
+        if (y1 >= sh) {
+            y1 = sh - 1;
+            fy = 0.0;
+        }
+        for (int tx = 0; tx < target; ++tx) {
+            const double sx = (tx + 0.5) * sw / target - 0.5;
+            int x0 = static_cast<int>(std::floor(sx));
+            double fx = sx - x0;
+            if (x0 < 0) {
+                x0 = 0;
+                fx = 0.0;
+            }
+            int x1 = x0 + 1;
+            if (x1 >= sw) {
+                x1 = sw - 1;
+                fx = 0.0;
+            }
+            const double w00 = (1.0 - fx) * (1.0 - fy);
+            const double w10 = fx * (1.0 - fy);
+            const double w01 = (1.0 - fx) * fy;
+            const double w11 = fx * fy;
+            double ra = 0, ga = 0, ba = 0, aa = 0;
+            auto sample = [&](int x, int y, double wgt) {
+                const BYTE* p = &src[(static_cast<size_t>(y) * sw + x) * 4];
+                const double a = p[3] / 255.0;
+                ra += p[0] * a * wgt;
+                ga += p[1] * a * wgt;
+                ba += p[2] * a * wgt;
+                aa += a * wgt;
+            };
+            sample(x0, y0, w00);
+            sample(x1, y0, w10);
+            sample(x0, y1, w01);
+            sample(x1, y1, w11);
+            BYTE* d = &out[(static_cast<size_t>(ty) * target + tx) * 4];
+            if (aa > 0.0001) {
+                d[0] = static_cast<BYTE>(clamp_byte(ra / aa));
+                d[1] = static_cast<BYTE>(clamp_byte(ga / aa));
+                d[2] = static_cast<BYTE>(clamp_byte(ba / aa));
+                d[3] = static_cast<BYTE>(clamp_byte(aa * 255.0));
+            }
+        }
+    }
+    return true;
+}
+
+const IconEntry* get_icon(const std::string& path) {
+    for (const auto& e : g_icons) {
+        if (e.px == g_icon_px && e.path == path) return &e;
+    }
+    IconEntry e;
+    e.path = path;
+    e.px = g_icon_px;
+    std::wstring wpath = utf8_to_wide(path);
+    if (!wpath.empty()) {
+        SHFILEINFOW sfi = {};
+        if (SHGetFileInfoW(wpath.c_str(), 0, &sfi, sizeof(sfi),
+                           SHGFI_ICON | SHGFI_LARGEICON)) {
+            if (sfi.hIcon) {
+                extract_icon_rgba(sfi.hIcon, g_icon_px, e.rgba);
+                DestroyIcon(sfi.hIcon);
+            }
+        }
+    }
+    if (e.rgba.empty()) {
+        SHFILEINFOW sfi = {};
+        if (SHGetFileInfoW(L"file", FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
+                           SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES)) {
+            if (sfi.hIcon) {
+                extract_icon_rgba(sfi.hIcon, g_icon_px, e.rgba);
+                DestroyIcon(sfi.hIcon);
+            }
+        }
+    }
+    g_icons.push_back(std::move(e));
+    return &g_icons.back();
+}
+
+void draw_icon_rgba(BYTE* bits, int w, int h, int dx, int dy, const std::vector<BYTE>& rgba,
+                    int px) {
+    for (int y = 0; y < px; ++y) {
+        const int ty = dy + y;
+        if (ty < 0 || ty >= h) continue;
+        for (int x = 0; x < px; ++x) {
+            const int tx = dx + x;
+            if (tx < 0 || tx >= w) continue;
+            const BYTE* s = &rgba[(static_cast<size_t>(y) * px + x) * 4];
+            const int a = s[3];
+            if (a == 0) continue;
+            blend_px_alpha(bits, w, h, tx, ty, s[0], s[1], s[2], a);
+        }
+    }
+}
+
+/* ---- monitor helpers (all returned rects are in overlay client coords) ---- */
+
+struct MonRect {
+    int l;
+    int t;
+    int r;
+    int b;
+};
+
+MonRect monitor_for_rect(const GridRect& g) {
+    RECT rc = {g.left + g_origin_x, g.top + g_origin_y, g.right + g_origin_x,
+               g.bottom + g_origin_y};
+    HMONITOR mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        return {mi.rcMonitor.left - g_origin_x, mi.rcMonitor.top - g_origin_y,
+                mi.rcMonitor.right - g_origin_x, mi.rcMonitor.bottom - g_origin_y};
+    }
+    return {0, 0, g_width, g_height};
+}
+
+/* Visible rect: a docked grid shrinks toward its docked edge as slide -> 1. */
+void display_rect(const GridRect& g, int* out_l, int* out_t, int* out_r, int* out_b) {
+    int l = g.left;
+    int t = g.top;
+    int r = g.right;
+    int b = g.bottom;
+    if (g.dock != 0 && g.slide > 0.0) {
+        const int w = r - l;
+        const int h = b - t;
+        const double s = std::clamp(g.slide, 0.0, 1.0);
+        switch (g.dock) {
+            case 1: {
+                const int nw = std::min(
+                    w, std::max(g_handle_w,
+                                static_cast<int>(std::lround(w - s * (w - g_handle_w)))));
+                r = l + nw;
+                break;
+            }
+            case 2: {
+                const int nw = std::min(
+                    w, std::max(g_handle_w,
+                                static_cast<int>(std::lround(w - s * (w - g_handle_w)))));
+                l = r - nw;
+                break;
+            }
+            case 3: {
+                const int nh = std::min(
+                    h, std::max(g_handle_h,
+                                static_cast<int>(std::lround(h - s * (h - g_handle_h)))));
+                b = t + nh;
+                break;
+            }
+            case 4: {
+                const int nh = std::min(
+                    h, std::max(g_handle_h,
+                                static_cast<int>(std::lround(h - s * (h - g_handle_h)))));
+                t = b - nh;
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    *out_l = l;
+    *out_t = t;
+    *out_r = r;
+    *out_b = b;
+}
+
+bool is_docked_at_edge(const GridRect& g, int dock) {
+    if (dock == 0) return false;
+    const MonRect m = monitor_for_rect(g);
+    switch (dock) {
+        case 1:
+            return std::abs(g.left - m.l) <= 2;
+        case 2:
+            return std::abs(g.right - m.r) <= 2;
+        case 3:
+            return std::abs(g.top - m.t) <= 2;
+        case 4:
+            return std::abs(g.bottom - m.b) <= 2;
+        default:
+            return false;
+    }
+}
+
+int detect_edge_dock(const GridRect& g) {
+    const MonRect m = monitor_for_rect(g);
+    if (std::abs(g.left - m.l) <= 2) return 1;
+    if (std::abs(g.right - m.r) <= 2) return 2;
+    if (std::abs(g.top - m.t) <= 2) return 3;
+    if (std::abs(g.bottom - m.b) <= 2) return 4;
+    return 0;
+}
+
+/* Snap a dragged rect to the nearest monitor edge when close enough. */
+int apply_dock_snap(GridRect& g) {
+    const MonRect m = monitor_for_rect(g);
+    const int w = g.right - g.left;
+    const int h = g.bottom - g.top;
+    const int dist[4] = {g.left - m.l, m.r - g.right, g.top - m.t, m.b - g.bottom};
+    int best = g_dock_snap + 1;
+    int dock = 0;
+    for (int i = 0; i < 4; ++i) {
+        const int d = std::max(0, dist[i]);
+        if (d < best) {
+            best = d;
+            dock = i + 1;
+        }
+    }
+    if (best > g_dock_snap) return 0;
+    switch (dock) {
+        case 1:
+            g.left = m.l;
+            g.right = g.left + w;
+            break;
+        case 2:
+            g.right = m.r;
+            g.left = g.right - w;
+            break;
+        case 3:
+            g.top = m.t;
+            g.bottom = g.top + h;
+            break;
+        case 4:
+            g.bottom = m.b;
+            g.top = g.bottom - h;
+            break;
+        default:
+            break;
+    }
+    return dock;
+}
+
+/* ---- item layout ---- */
+
+struct ItemLayout {
+    int content_l = 0;
+    int content_t = 0;
+    int content_r = 0;
+    int content_b = 0;
+    int cols = 1;
+};
+
+ItemLayout item_layout(int l, int t, int r, int b, int item_count) {
+    ItemLayout lay;
+    const int inner_w = (r - l) - 2 * g_corner_pad;
+    lay.cols = inner_w / g_item_cell_w;
+    if (lay.cols < 1) lay.cols = 1;
+    (void)item_count;
+    const int used = lay.cols * g_item_cell_w;
+    lay.content_l = l + ((r - l) - used) / 2;
+    lay.content_r = lay.content_l + used;
+    lay.content_t = t + g_title_h + g_item_gap;
+    lay.content_b = b - g_corner_pad;
+    return lay;
+}
+
+bool item_cell_rect(int l, int t, int r, int b, int item_count, int idx, int* ox, int* oy) {
+    ItemLayout lay = item_layout(l, t, r, b, item_count);
+    const int col = idx % lay.cols;
+    const int row = idx / lay.cols;
+    const int cx = lay.content_l + col * g_item_cell_w;
+    const int cy = lay.content_t + row * g_item_cell_h;
+    if (cy + g_item_cell_h > lay.content_b + 2) return false;
+    if (cx + g_item_cell_w > lay.content_r + 2) return false;
+    *ox = cx;
+    *oy = cy;
+    return true;
+}
+
+int item_at(int grid_index, int x, int y) {
+    if (grid_index < 0 || grid_index >= static_cast<int>(g_grids.size())) return -1;
+    const GridRect& g = g_grids[static_cast<size_t>(grid_index)];
+    if (g.slide > 0.05) return -1;
+    int l, t, r, b;
+    display_rect(g, &l, &t, &r, &b);
+    if (y < t + g_title_h) return -1;
+    const int count = static_cast<int>(g.items.size());
+    for (int i = 0; i < count; ++i) {
+        int cx = 0, cy = 0;
+        if (!item_cell_rect(l, t, r, b, count, i, &cx, &cy)) break;
+        if (x >= cx && x < cx + g_item_cell_w && y >= cy && y < cy + g_item_cell_h) return i;
+    }
+    return -1;
+}
+
+int grid_index_at(int x, int y) {
+    for (int i = static_cast<int>(g_grids.size()) - 1; i >= 0; --i) {
+        const GridRect& g = g_grids[static_cast<size_t>(i)];
+        int l, t, r, b;
+        display_rect(g, &l, &t, &r, &b);
+        if (x >= l && x < r && y >= t && y < b) return i;
+    }
+    return -1;
+}
+
+void launch_path(const std::string& utf8) {
+    std::wstring w = utf8_to_wide(utf8);
+    if (w.empty()) return;
+    HINSTANCE r = ShellExecuteW(nullptr, L"open", w.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(r) <= 32) MessageBeep(MB_ICONWARNING);
+}
+
+/* Render all grids into the layered window using UpdateLayeredWindow. */
+void render() {
+    if (!g_grid_hwnd || !g_mem_dc || !g_bits || g_width <= 0 || g_height <= 0) return;
+
+    std::memset(g_bits, 0, static_cast<size_t>(g_width) * g_height * 4);
+
+    for (size_t gi = 0; gi < g_grids.size(); ++gi) {
+        const GridRect& g = g_grids[gi];
+        int l, t, r, b;
+        display_rect(g, &l, &t, &r, &b);
+        if (r - l < 2 || b - t < 2) continue;
+
+        const bool collapsed = g.slide > 0.55;
+        const double rad = std::clamp(g_radius, 0.0,
+                                      std::min((r - l) * 0.5, (b - t) * 0.5));
+
+        /* Translucent rounded fill from current theme */
+        fill_round_rect(g_bits, g_width, g_height, l, t, r, b, rad, g_theme.fill_r,
+                        g_theme.fill_g, g_theme.fill_b, g_theme.fill_a);
+
+        /* Rounded border */
+        const double border_w = 2.0;
+        const int border_a = (static_cast<int>(gi) == g_drag_idx) ? 235 : g_theme.border_a;
+        stroke_round_rect(g_bits, g_width, g_height, l, t, r, b, rad, border_w, g_theme.border_r,
+                          g_theme.border_g, g_theme.border_b, border_a);
+
+        if (!collapsed) {
+            /* Thin divider under the title strip hints the drag area. */
+            const int div_y = t + g_title_h;
+            const int div_l = l + static_cast<int>(rad);
+            const int div_r = r - static_cast<int>(rad);
+            if (div_r > div_l) {
+                const int div_a = std::max(30, g_theme.border_a / 3);
+                for (int y = div_y; y < div_y + 1; ++y) {
+                    for (int x = div_l; x < div_r; ++x) {
+                        blend_px_alpha(g_bits, g_width, g_height, x, y, g_theme.border_r,
+                                       g_theme.border_g, g_theme.border_b, div_a);
+                    }
+                }
             }
 
-            EndPaint(hwnd, &ps);
+            /* Title */
+            const int title_w = (r - l) - 2 * g_pad_x;
+            const int title_text_h = g_title_h - 2 * g_pad_y;
+            draw_text_clipped(g_bits, g_width, g_height, l + g_pad_x, t + g_pad_y, g.title,
+                              g_theme.title_r, g_theme.title_g, g_theme.title_b,
+                              g_theme.title_a, title_w, title_text_h, false, g_title_font);
+
+            /* Items */
+            const int count = static_cast<int>(g.items.size());
+            for (int ii = 0; ii < count; ++ii) {
+                int cx = 0, cy = 0;
+                if (!item_cell_rect(l, t, r, b, count, ii, &cx, &cy)) break;
+                const bool hovered =
+                    g_hover_grid == static_cast<int>(gi) && g_hover_item == ii;
+                if (hovered) {
+                    fill_round_rect(g_bits, g_width, g_height, cx + 2, cy + 1,
+                                    cx + g_item_cell_w - 2, cy + g_item_cell_h - 1, 8.0,
+                                    g_theme.hover_r, g_theme.hover_g, g_theme.hover_b,
+                                    g_theme.hover_a);
+                }
+                const IconEntry* icon = get_icon(g.items[static_cast<size_t>(ii)].path);
+                const int ix = cx + (g_item_cell_w - g_icon_px) / 2;
+                const int iy = cy + g_item_gap;
+                if (icon && !icon->rgba.empty()) {
+                    draw_icon_rgba(g_bits, g_width, g_height, ix, iy, icon->rgba, g_icon_px);
+                }
+                const int ly = iy + g_icon_px + 2;
+                draw_text_clipped(g_bits, g_width, g_height, cx + 3, ly,
+                                  g.items[static_cast<size_t>(ii)].name.c_str(),
+                                  g_theme.text_r, g_theme.text_g, g_theme.text_b,
+                                  g_theme.text_a, g_item_cell_w - 6, g_label_h, true,
+                                  g_item_font);
+            }
+        } else {
+            /* Collapsed handle grip: short bright bar centered on the strip. */
+            const bool vertical = (g.dock == 1 || g.dock == 2);
+            const int cx = (l + r) / 2;
+            const int cy = (t + b) / 2;
+            if (vertical) {
+                const int hw = std::max(1, g_handle_grip / 2);
+                const int hh = g_handle_grip_len / 2;
+                fill_round_rect(g_bits, g_width, g_height, cx - hw, cy - hh, cx + hw, cy + hh,
+                                hw, 255, 255, 255, 190);
+            } else {
+                const int hw = g_handle_grip_len / 2;
+                const int hh = std::max(1, g_handle_grip / 2);
+                fill_round_rect(g_bits, g_width, g_height, cx - hw, cy - hh, cx + hw, cy + hh,
+                                hh, 255, 255, 255, 190);
+            }
+        }
+    }
+
+    HDC screen = GetDC(nullptr);
+    if (!screen) return;
+    POINT src = {0, 0};
+    SIZE size = {g_width, g_height};
+    BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    UpdateLayeredWindow(g_grid_hwnd, screen, nullptr, &size, g_mem_dc, &src, 0, &blend, ULW_ALPHA);
+    ReleaseDC(nullptr, screen);
+}
+
+/* Classify which interactive part of a grid is under client point (x, y). */
+int classify(int x, int y, int* out_index, int* out_resize_flags) {
+    if (out_index) *out_index = -1;
+    if (out_resize_flags) *out_resize_flags = 0;
+    for (int i = static_cast<int>(g_grids.size()) - 1; i >= 0; --i) {
+        const auto& g = g_grids[static_cast<size_t>(i)];
+        int l, t, r, b;
+        display_rect(g, &l, &t, &r, &b);
+        if (x < l || x >= r || y < t || y >= b) continue;
+
+        if (g.slide > 0.05) {
+            if (out_index) *out_index = i;
+            return ZONE_DRAG;
+        }
+
+        int flags = 0;
+        if (x - l <= g_edge) flags |= 1;
+        if (r - x <= g_edge) flags |= 2;
+        if (y - t <= g_edge) flags |= 4;
+        if (b - y <= g_edge) flags |= 8;
+        if (flags != 0) {
+            if (out_index) *out_index = i;
+            if (out_resize_flags) *out_resize_flags = flags;
+            return ZONE_RESIZE;
+        }
+        if (y - t < g_title_h) {
+            if (out_index) *out_index = i;
+            return ZONE_DRAG;
+        }
+        if (out_index) *out_index = i;
+        return ZONE_INTERIOR;
+    }
+    return ZONE_NONE;
+}
+
+bool point_to_client(POINT screen_pt, int* cx, int* cy) {
+    *cx = screen_pt.x - g_origin_x;
+    *cy = screen_pt.y - g_origin_y;
+    return true;
+}
+
+void show_grid_menu(int index, int item, POINT cursor) {
+    const bool en = g_lang == 1;
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, 1, en ? L"New grid" : L"新建格子");
+    if (item >= 0) AppendMenuW(menu, MF_STRING, 2, en ? L"Remove from grid" : L"从格子移除");
+    AppendMenuW(menu, MF_STRING, 3, en ? L"Open settings" : L"打开设置");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 4, en ? L"Hide this grid" : L"隐藏此格子");
+    SetForegroundWindow(g_grid_hwnd);
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, cursor.x,
+                             cursor.y, 0, g_grid_hwnd, nullptr);
+    PostMessageW(g_grid_hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    if (cmd <= 0 || !g_event_cb) return;
+    switch (cmd) {
+        case 1:
+            g_event_cb(12, 0, 0, 0, 0, 0);
+            break;
+        case 2:
+            if (item >= 0) g_event_cb(10, index, item, 0, 0, 0);
+            break;
+        case 3:
+            g_event_cb(11, 0, 0, 0, 0, 0);
+            break;
+        case 4:
+            g_event_cb(2, index, 0, 0, 0, 0);
+            break;
+        default:
+            break;
+    }
+}
+
+void ensure_dock_timer() {
+    if (!g_grid_hwnd) return;
+    bool any = false;
+    for (const auto& g : g_grids) {
+        if (g.dock != 0) {
+            any = true;
+            break;
+        }
+    }
+    if (any) {
+        SetTimer(g_grid_hwnd, YD_TIMER_DOCK, 25, nullptr);
+    } else {
+        KillTimer(g_grid_hwnd, YD_TIMER_DOCK);
+    }
+}
+
+/* Drive dock slide animation and hover expand/collapse. */
+void dock_tick() {
+    if (!g_grid_hwnd || !IsWindowVisible(g_grid_hwnd)) return;
+    POINT cursor;
+    if (!GetCursorPos(&cursor)) return;
+    const int cx = cursor.x - g_origin_x;
+    const int cy = cursor.y - g_origin_y;
+    const DWORD now = GetTickCount();
+    bool any_dock = false;
+    bool changed = false;
+
+    for (size_t i = 0; i < g_grids.size(); ++i) {
+        GridRect& g = g_grids[i];
+        if (g.dock == 0) continue;
+        any_dock = true;
+        if (static_cast<int>(i) == g_drag_idx) {
+            g.leave_tick = 0;
+            g.slide_target = 0.0;
+            continue;
+        }
+        int l, t, r, b;
+        display_rect(g, &l, &t, &r, &b);
+        const bool over = (cx >= l && cx < r && cy >= t && cy < b);
+        if (over) {
+            g.leave_tick = 0;
+            g.slide_target = 0.0;
+        } else if (g.slide_target == 0.0) {
+            if (g.leave_tick == 0) {
+                g.leave_tick = now;
+            } else if (now - g.leave_tick >= static_cast<DWORD>(g_dock_delay_ms)) {
+                g.slide_target = 1.0;
+            }
+        }
+        if (g.slide != g.slide_target) {
+            const double step = 0.16;
+            if (g.slide < g.slide_target) {
+                g.slide = std::min(g.slide_target, g.slide + step);
+            } else {
+                g.slide = std::max(g.slide_target, g.slide - step);
+            }
+            changed = true;
+        }
+    }
+    if (changed) render();
+    if (!any_dock) KillTimer(g_grid_hwnd, YD_TIMER_DOCK);
+}
+
+LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        case WM_TIMER:
+            if (wparam == YD_TIMER_DOCK) {
+                dock_tick();
+                return 0;
+            }
+            break;
+        case WM_NCHITTEST: {
+            POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            int cx = 0, cy = 0;
+            point_to_client(pt, &cx, &cy);
+            int idx = -1, flags = 0;
+            int zone = classify(cx, cy, &idx, &flags);
+            return zone == ZONE_NONE ? HTTRANSPARENT : HTCLIENT;
+        }
+        case WM_SETCURSOR: {
+            if (LOWORD(lparam) == HTCLIENT) {
+                if (g_drag_idx >= 0) {
+                    LPCWSTR drag_cursor = MAKEINTRESOURCEW(32646); /* IDC_SIZEALL */
+                    if (g_drag_mode == ZONE_RESIZE) {
+                        const bool left = (g_resize_flags & 1) != 0;
+                        const bool right = (g_resize_flags & 2) != 0;
+                        const bool top = (g_resize_flags & 4) != 0;
+                        const bool bottom = (g_resize_flags & 8) != 0;
+                        if ((left || right) && (top || bottom)) {
+                            drag_cursor = MAKEINTRESOURCEW((left && top) || (right && bottom)
+                                                               ? 32642
+                                                               : 32643);
+                        } else if (left || right) {
+                            drag_cursor = MAKEINTRESOURCEW(32644);
+                        } else {
+                            drag_cursor = MAKEINTRESOURCEW(32645);
+                        }
+                    }
+                    SetCursor(LoadCursorW(nullptr, drag_cursor));
+                    return TRUE;
+                }
+                POINT pt;
+                GetCursorPos(&pt);
+                int cx = 0, cy = 0;
+                point_to_client(pt, &cx, &cy);
+                int idx = -1, flags = 0;
+                int zone = classify(cx, cy, &idx, &flags);
+                LPCWSTR cursor_id = MAKEINTRESOURCEW(32512); /* IDC_ARROW */
+                if (zone == ZONE_RESIZE) {
+                    const bool left = (flags & 1) != 0;
+                    const bool right = (flags & 2) != 0;
+                    const bool top = (flags & 4) != 0;
+                    const bool bottom = (flags & 8) != 0;
+                    if ((left || right) && (top || bottom)) {
+                        cursor_id = MAKEINTRESOURCEW((left && top) || (right && bottom) ? 32642
+                                                                                       : 32643);
+                    } else if (left || right) {
+                        cursor_id = MAKEINTRESOURCEW(32644);
+                    } else if (top || bottom) {
+                        cursor_id = MAKEINTRESOURCEW(32645);
+                    }
+                } else if (zone == ZONE_DRAG) {
+                    cursor_id = MAKEINTRESOURCEW(32646); /* IDC_SIZEALL */
+                } else if (zone == ZONE_INTERIOR && item_at(idx, cx, cy) >= 0) {
+                    cursor_id = MAKEINTRESOURCEW(32649); /* IDC_HAND */
+                }
+                SetCursor(LoadCursorW(nullptr, cursor_id));
+                return TRUE;
+            }
+            break;
+        }
+        case WM_LBUTTONDOWN: {
+            POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            int idx = -1, flags = 0;
+            int zone = classify(pt.x, pt.y, &idx, &flags);
+            if (zone == ZONE_DRAG || zone == ZONE_RESIZE) {
+                g_drag_idx = idx;
+                g_drag_mode = zone;
+                g_resize_flags = flags;
+                g_drag_start = pt;
+                g_drag_moved = false;
+                /* Grabbing a collapsed docked grid expands it immediately. */
+                if (g_grids[static_cast<size_t>(idx)].slide != 0.0) {
+                    g_grids[static_cast<size_t>(idx)].slide = 0.0;
+                    g_grids[static_cast<size_t>(idx)].slide_target = 0.0;
+                    g_grids[static_cast<size_t>(idx)].leave_tick = 0;
+                    render();
+                }
+                g_drag_start_rect = g_grids[static_cast<size_t>(idx)];
+                SetCapture(hwnd);
+            }
+            return 0;
+        }
+        case WM_LBUTTONDBLCLK: {
+            POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            int idx = -1, flags = 0;
+            int zone = classify(pt.x, pt.y, &idx, &flags);
+            if (zone == ZONE_INTERIOR) {
+                int ii = item_at(idx, pt.x, pt.y);
+                if (ii >= 0 && idx >= 0 && idx < static_cast<int>(g_grids.size())) {
+                    const GridRect& g = g_grids[static_cast<size_t>(idx)];
+                    if (ii < static_cast<int>(g.items.size())) {
+                        launch_path(g.items[static_cast<size_t>(ii)].path);
+                    }
+                }
+            }
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            if (g_drag_idx < 0) {
+                POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+                int gi = grid_index_at(pt.x, pt.y);
+                int ii = item_at(gi, pt.x, pt.y);
+                if (gi != g_hover_grid || ii != g_hover_item) {
+                    g_hover_grid = gi;
+                    g_hover_item = ii;
+                    render();
+                }
+                TRACKMOUSEEVENT tme = {};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&tme);
+                return 0;
+            }
+            POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            const int dx = pt.x - g_drag_start.x;
+            const int dy = pt.y - g_drag_start.y;
+            if (!g_drag_moved) {
+                if (std::abs(dx) < g_move_slop && std::abs(dy) < g_move_slop) return 0;
+                g_drag_moved = true;
+            }
+            GridRect& g = g_grids[static_cast<size_t>(g_drag_idx)];
+            if (g_drag_mode == ZONE_DRAG) {
+                const int w = g_drag_start_rect.right - g_drag_start_rect.left;
+                const int h = g_drag_start_rect.bottom - g_drag_start_rect.top;
+                const int max_x = std::max(0, g_width - w);
+                const int max_y = std::max(0, g_height - h);
+                g.left = std::clamp(g_drag_start_rect.left + dx, 0, max_x);
+                g.top = std::clamp(g_drag_start_rect.top + dy, 0, max_y);
+                g.right = g.left + w;
+                g.bottom = g.top + h;
+            } else {
+                g.left = g_drag_start_rect.left;
+                g.top = g_drag_start_rect.top;
+                g.right = g_drag_start_rect.right;
+                g.bottom = g_drag_start_rect.bottom;
+                if (g_resize_flags & 1) {
+                    g.left = std::clamp(g_drag_start_rect.left + dx, 0, g.right - g_min_w);
+                }
+                if (g_resize_flags & 2) {
+                    g.right = std::clamp(g_drag_start_rect.right + dx, g.left + g_min_w, g_width);
+                }
+                if (g_resize_flags & 4) {
+                    g.top = std::clamp(g_drag_start_rect.top + dy, 0, g.bottom - g_min_h);
+                }
+                if (g_resize_flags & 8) {
+                    g.bottom =
+                        std::clamp(g_drag_start_rect.bottom + dy, g.top + g_min_h, g_height);
+                }
+            }
+            render();
+            return 0;
+        }
+        case WM_MOUSELEAVE: {
+            if (g_hover_grid != -1 || g_hover_item != -1) {
+                g_hover_grid = -1;
+                g_hover_item = -1;
+                render();
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            if (g_drag_idx < 0) break;
+            ReleaseCapture();
+            const int idx = g_drag_idx;
+            g_drag_idx = -1;
+            if (idx < 0 || idx >= static_cast<int>(g_grids.size())) return 0;
+            if (!g_drag_moved) {
+                return 0;
+            }
+            GridRect& g = g_grids[static_cast<size_t>(idx)];
+            const int dock = apply_dock_snap(g);
+            g.dock = dock;
+            g.leave_tick = 0;
+            if (dock != 0) {
+                g.slide = 0.0;
+                g.slide_target = 1.0;
+            } else {
+                g.slide = 0.0;
+                g.slide_target = 0.0;
+            }
+            const int base_left = g.left;
+            const int base_top = g.top;
+            const int base_right = g.right;
+            const int base_bottom = g.bottom;
+            ensure_dock_timer();
+            render();
+            if (g_event_cb) {
+                g_event_cb(1, idx, base_left + g_origin_x, base_top + g_origin_y,
+                           base_right + g_origin_x, base_bottom + g_origin_y);
+            }
+            return 0;
+        }
+        case WM_RBUTTONUP: {
+            POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            int idx = -1, flags = 0;
+            int zone = classify(pt.x, pt.y, &idx, &flags);
+            if (zone != ZONE_NONE && idx >= 0) {
+                int item = item_at(idx, pt.x, pt.y);
+                POINT cursor;
+                GetCursorPos(&cursor);
+                show_grid_menu(idx, item, cursor);
+            }
+            return 0;
+        }
+        case WM_DROPFILES: {
+            HDROP drop = reinterpret_cast<HDROP>(wparam);
+            POINT pt = {0, 0};
+            DragQueryPoint(drop, &pt);
+            int idx = grid_index_at(pt.x, pt.y);
+            if (idx >= 0 && idx < static_cast<int>(g_grids.size()) &&
+                g_grids[static_cast<size_t>(idx)].slide <= 0.05 && g_drop_cb) {
+                const UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+                for (UINT i = 0; i < n; ++i) {
+                    wchar_t path[2048] = {0};
+                    const UINT len = DragQueryFileW(drop, i, path,
+                                                    static_cast<UINT>(sizeof(path) / sizeof(path[0])));
+                    if (len == 0) continue;
+                    std::string utf8 = wide_to_utf8(path);
+                    if (!utf8.empty()) g_drop_cb(idx, utf8.c_str());
+                }
+            }
+            DragFinish(drop);
             return 0;
         }
         case WM_DESTROY:
-            g_grid_hwnd = nullptr;
+            KillTimer(hwnd, YD_TIMER_DOCK);
+            if (g_grid_hwnd == hwnd) g_grid_hwnd = nullptr;
             return 0;
         default:
             return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
 }  // namespace
 
 extern "C" {
 
-/* Create the transparent grid overlay window. Returns 1 on success. */
 int yd_grid_window_create(void) {
     if (g_grid_hwnd) return 1;
 
     g_instance = GetModuleHandleW(nullptr);
     WNDCLASSW wc = {};
+    wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = grid_wnd_proc;
     wc.hInstance = g_instance;
     wc.lpszClassName = L"YuDesktopGridOverlay";
     RegisterClassW(&wc);
 
-    /* Cover the full virtual screen (multi-monitor aware) */
     int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
     int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
     int w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     int h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    g_origin_x = x;
+    g_origin_y = y;
+    g_width = w;
+    g_height = h;
 
-    g_grid_hwnd = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        L"YuDesktopGridOverlay",
-        L"YuDesktop Grid",
-        WS_POPUP,
-        x, y, w, h,
-        nullptr, nullptr, g_instance, nullptr);
+    /* Persistent canvas for UpdateLayeredWindow */
+    HDC screen = GetDC(nullptr);
+    if (screen) {
+        int dpi = GetDeviceCaps(screen, LOGPIXELSX);
+        double s = dpi > 0 ? dpi / 96.0 : 1.0;
+        auto sc = [s](int v) { return static_cast<int>(v * s + 0.5); };
+        g_title_h = sc(26);
+        g_edge = sc(6);
+        g_min_w = sc(140);
+        g_min_h = sc(90);
+        g_font_h = -sc(14);
+        g_item_font_h = -sc(12);
+        g_pad_x = sc(8);
+        g_pad_y = sc(5);
+        g_radius = s * 14.0;
+        g_handle_w = sc(10);
+        g_handle_h = sc(10);
+        g_dock_snap = sc(14);
+        g_move_slop = sc(3);
+        g_handle_grip = sc(4);
+        g_handle_grip_len = sc(26);
+        g_icon_px = sc(40);
+        g_item_cell_w = sc(82);
+        g_item_cell_h = sc(72);
+        g_item_gap = sc(4);
+        g_label_h = sc(17);
+        g_corner_pad = sc(6);
+    }
+    g_title_font = CreateFontW(g_font_h, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                               DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei");
+    g_item_font = CreateFontW(g_item_font_h, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei");
 
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    g_canvas_bmp = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    g_bits = static_cast<BYTE*>(bits);
+    g_mem_dc = CreateCompatibleDC(screen);
+    if (g_canvas_bmp) g_canvas_old = static_cast<HBITMAP>(SelectObject(g_mem_dc, g_canvas_bmp));
+    ReleaseDC(nullptr, screen);
+
+    /* No WS_EX_TRANSPARENT: WM_NCHITTEST makes grid areas interactive
+     * (items clickable, files droppable) and passes the rest through. */
+    DWORD ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+
+    g_grid_hwnd = CreateWindowExW(ex_style, L"YuDesktopGridOverlay", L"YuDesktop Grid", WS_POPUP, x,
+                                  y, w, h, nullptr, nullptr, g_instance, nullptr);
     if (!g_grid_hwnd) return 0;
+    DragAcceptFiles(g_grid_hwnd, TRUE);
 
-    /* Fully transparent base; painted areas remain visible */
-    SetLayeredWindowAttributes(g_grid_hwnd, 0, 255, LWA_ALPHA);
+    /* Stay at the desktop layer: owned by Progman, pushed to bottom of the
+     * top-level z-order so normal app windows cover the overlay. */
+    HWND progman = FindWindowW(L"Progman", nullptr);
+    if (progman) {
+        SetWindowLongPtrW(g_grid_hwnd, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(progman));
+    }
     ShowWindow(g_grid_hwnd, SW_SHOWNOACTIVATE);
-    UpdateWindow(g_grid_hwnd);
+    SetWindowPos(g_grid_hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    render();
     return 1;
 }
 
-/* Destroy the overlay window. */
 void yd_grid_window_destroy(void) {
     if (g_grid_hwnd) {
         DestroyWindow(g_grid_hwnd);
         g_grid_hwnd = nullptr;
     }
+    if (g_mem_dc) {
+        if (g_canvas_old) SelectObject(g_mem_dc, g_canvas_old);
+        DeleteDC(g_mem_dc);
+        g_mem_dc = nullptr;
+    }
+    if (g_canvas_bmp) {
+        DeleteObject(g_canvas_bmp);
+        g_canvas_bmp = nullptr;
+    }
+    if (g_title_font) {
+        DeleteObject(g_title_font);
+        g_title_font = nullptr;
+    }
+    if (g_item_font) {
+        DeleteObject(g_item_font);
+        g_item_font = nullptr;
+    }
+    g_canvas_old = nullptr;
+    g_bits = nullptr;
+    g_icons.clear();
+    g_grids.clear();
 }
 
-/* Replace all grid rectangles. Each rect: left,top,right,bottom,title(UTF-8). */
 int yd_grid_window_set_rects(const YD_GRID_RECT* rects, int count) {
+    std::vector<GridRect> old = std::move(g_grids);
     g_grids.clear();
-    if (!rects || count <= 0) {
-        if (g_grid_hwnd) InvalidateRect(g_grid_hwnd, nullptr, TRUE);
-        return 1;
+    g_hover_grid = -1;
+    g_hover_item = -1;
+    if (rects && count > 0) {
+        for (int i = 0; i < count; ++i) {
+            GridRect g = {};
+            /* Convert virtual-screen rect to overlay client coords */
+            g.left = rects[i].left - g_origin_x;
+            g.top = rects[i].top - g_origin_y;
+            g.right = rects[i].right - g_origin_x;
+            g.bottom = rects[i].bottom - g_origin_y;
+            std::strncpy(g.title, rects[i].title, sizeof(g.title) - 1);
+
+            /* Carry over docking state for the same grid title as long as the
+             * grid is still anchored to that monitor edge. */
+            const GridRect* prev = nullptr;
+            for (const auto& o : old) {
+                if (std::strcmp(o.title, g.title) == 0) {
+                    prev = &o;
+                    break;
+                }
+            }
+            if (prev && prev->dock != 0 && is_docked_at_edge(g, prev->dock)) {
+                g.dock = prev->dock;
+                g.slide = prev->slide;
+                g.slide_target = prev->slide_target;
+                g.leave_tick = prev->leave_tick;
+            } else {
+                /* A rect that already sits flush against a monitor edge (e.g.
+                 * restored after restart) is treated as docked + collapsed. */
+                const int dock = detect_edge_dock(g);
+                if (dock != 0) {
+                    g.dock = dock;
+                    g.slide = 1.0;
+                    g.slide_target = 1.0;
+                }
+            }
+            g_grids.push_back(std::move(g));
+        }
     }
-    for (int i = 0; i < count; ++i) {
-        GridRect g = {};
-        g.left = rects[i].left;
-        g.top = rects[i].top;
-        g.right = rects[i].right;
-        g.bottom = rects[i].bottom;
-        std::strncpy(g.title, rects[i].title, sizeof(g.title) - 1);
-        g_grids.push_back(g);
-    }
-    if (g_grid_hwnd) InvalidateRect(g_grid_hwnd, nullptr, TRUE);
+    ensure_dock_timer();
+    if (g_grid_hwnd) render();
     return 1;
 }
 
-/* Show/hide the overlay without recreating it. */
+int yd_grid_window_set_items(const YD_GRID_ITEM_REF* items, int count) {
+    for (auto& g : g_grids) g.items.clear();
+    if (items && count > 0) {
+        for (int i = 0; i < count; ++i) {
+            const int gi = items[i].grid_index;
+            if (gi < 0 || gi >= static_cast<int>(g_grids.size())) continue;
+            GridItem it;
+            it.name = items[i].name ? items[i].name : "";
+            it.path = items[i].path ? items[i].path : "";
+            if (it.path.empty()) continue;
+            g_grids[static_cast<size_t>(gi)].items.push_back(std::move(it));
+        }
+    }
+    g_hover_grid = -1;
+    g_hover_item = -1;
+    if (g_grid_hwnd) render();
+    return 1;
+}
+
+int yd_grid_window_set_theme(const YD_GRID_THEME* theme) {
+    if (!theme) return 0;
+    g_theme = *theme;
+    if (g_grid_hwnd) render();
+    return 1;
+}
+
 int yd_grid_window_set_visible(int visible) {
     if (!g_grid_hwnd) return 0;
     ShowWindow(g_grid_hwnd, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
+    if (visible) {
+        SetWindowPos(g_grid_hwnd, HWND_BOTTOM, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        render();
+        ensure_dock_timer();
+    } else {
+        KillTimer(g_grid_hwnd, YD_TIMER_DOCK);
+    }
     return 1;
 }
 
-int yd_virtual_screen_size(int* out_w, int* out_h) {
-    if (!out_w || !out_h) return 0;
-    *out_w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    *out_h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+int yd_grid_window_set_language(int lang) {
+    g_lang = lang == 1 ? 1 : 0;
+    return 1;
+}
+
+int yd_grid_window_set_callback(YD_GRID_CALLBACK callback) {
+    g_event_cb = callback;
+    return 1;
+}
+
+int yd_grid_window_set_drop_callback(YD_GRID_DROP_CALLBACK callback) {
+    g_drop_cb = callback;
+    return 1;
+}
+
+namespace {
+BOOL CALLBACK primary_monitor_proc(HMONITOR mon, HDC, LPRECT, LPARAM lp) {
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(mon, &mi) && (mi.dwFlags & MONITORINFOF_PRIMARY)) {
+        *reinterpret_cast<RECT*>(lp) = mi.rcMonitor;
+        return FALSE;
+    }
+    return TRUE;
+}
+}  // namespace
+
+int yd_primary_screen_rect(int* out_x, int* out_y, int* out_w, int* out_h) {
+    if (!out_x || !out_y || !out_w || !out_h) return 0;
+    RECT rc = {0, 0, 0, 0};
+    EnumDisplayMonitors(nullptr, nullptr, primary_monitor_proc, reinterpret_cast<LPARAM>(&rc));
+    if (rc.right > rc.left && rc.bottom > rc.top) {
+        *out_x = rc.left;
+        *out_y = rc.top;
+        *out_w = rc.right - rc.left;
+        *out_h = rc.bottom - rc.top;
+        return 1;
+    }
+    *out_x = 0;
+    *out_y = 0;
+    *out_w = GetSystemMetrics(SM_CXSCREEN);
+    *out_h = GetSystemMetrics(SM_CYSCREEN);
     return 1;
 }
 

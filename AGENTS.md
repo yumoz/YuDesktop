@@ -2,19 +2,20 @@
 
 ## Project
 
-Windows desktop organizer + desktop pet as a **portable single exe**. Rust workspace + C++17 Win32 native layer. No Tauri, no WebView2, no frontend, no HTTP. Formerly `YuJavaLab` (MyBatis demo) → Tauri version; both archived (`legacy/java/`, tags `v0.9-java-legacy` and `v0.9-tauri`).
+Windows desktop grid organizer as a **portable single exe**. Rust workspace + C++17 Win32 native layer. No Tauri, no WebView2, no frontend, no HTTP. Formerly `YuJavaLab` → Tauri version; both archived (`legacy/java/`, tags `v0.9-java-legacy` and `v0.9-tauri`).
 
 ## Architecture
 
 ```
-app/                        Rust main: Win32 message loop, menu callbacks, sorter, drag sync thread
-crates/yudesktop-core/      Pure Rust: Classifier rules, GridConfig model (portable, unit-testable)
+app/                        Rust main: Win32 message loop, settings/grid callbacks, grid store
+  src/store.rs              GridStore: grid & item CRUD, theme/language, grid.json persistence
+crates/yudesktop-core/      Pure Rust: Grid/GridItem/GridConfig model, theme presets (platform-independent)
 crates/yudesktop-native/    Rust FFI wrapper around C++ static lib
 native/                     C++17 + Win32:
-  - desktop_icons.cpp         Cross-process SysListView32 access via LVM_GET/SETITEMPOSITION
-  - grid_window.cpp           Transparent layered overlay, draws grid rectangles only (mouse passes through)
-  - context_menu.cpp          WH_MOUSE_LL hook for desktop right-click menu (no registry)
-  - pet_window.cpp            GDI layered pet window + floating animation + status bubble
+  - grid_window.cpp           Transparent layered overlay: grid boxes + shell icons + labels,
+                              double-click launch, drag-drop files, drag/resize, edge docking
+  - settings_window.cpp       Win32 settings window (language / theme / grid management) + tray
+  - yudesktop_native.cpp      DPI awareness, single-instance guard, message loop
 ```
 
 **Layering rules**
@@ -22,8 +23,9 @@ native/                     C++17 + Win32:
 - `yudesktop-core` MUST NOT depend on Windows APIs — keep it platform-independent so `cargo test` runs anywhere.
 - All Win32 calls live in `native/` (C++) exposed through a pure C ABI in `native/include/yudesktop_native.h`; Rust calls them via `extern "C"`.
 - `build.rs` compiles C++ into a **static lib** with the `cc` crate — no DLL distribution.
-- **Never hide desktop icons.** Grid is a visual overlay; real icons stay fully interactive.
-- **Never move files.** Organizing only changes icon display positions via `LVM_SETITEMPOSITION`.
+- **Grids are self-contained containers**: they store absolute paths of app shortcuts, files and folders (`items: [{name, path}]`).
+- **Never move or delete user files.** Adding/removing a grid item only stores/removes a path reference; launching uses `ShellExecuteW`.
+- **Settings window scope is fixed**: 语言 (language), 主题 (theme), 格子管理 (grid management). Do NOT add one-click sort/restore/desktop icon sync/pet/context-menu injection features.
 
 ## Commands
 
@@ -41,39 +43,29 @@ RUSTFLAGS='-C target-feature=+crt-static' cargo build --release -p yudesktop-app
 # PowerShell: $env:RUSTFLAGS = '-C target-feature=+crt-static'
 ```
 
-> **Cargo proxy caveat:** `HTTPS_PROXY=http://127.0.0.1:54099` (WorkBuddy local proxy) returns 504 for crates. Prefix commands with `NO_PROXY='*' no_proxy='*' HTTP_PROXY= HTTPS_PROXY= http_proxy= https_proxy=`. Cargo config uses official sparse index (backup `~/.cargo/config.toml.bak-yudesktop`).
+> **Cargo proxy caveat:** `HTTPS_PROXY=http://127.0.0.1:54099` (WorkBuddy local proxy) returns 504 for crates. Prefix commands with `NO_PROXY='*' no_proxy='*' HTTP_PROXY= HTTPS_PROXY= http_proxy= https_proxy=`.
 
-> **C++ build caveat:** `cl.exe` not on PATH; `build.rs` adds Windows SDK include dirs and `/std:c++17`. Keep C++ source files ASCII-only (MSVC code page 936 emits C4819 for UTF-8 Chinese comments).
+> **C++ build caveat:** `cl.exe` not on PATH; `build.rs` adds Windows SDK include dirs and `/std:c++17` `/utf-8`. Keep C++ source ASCII-only for comments.
 
-## Desktop organizing
+## Grids & settings
 
-- Grid categories: `documents` / `images` / `apps` / `archives` (see `Category::dir_name` in core).
-- `GridConfig` (`core/src/grid.rs`) holds grids (rect + members + locked), `original_positions` for restore, `last_sort`, `visible`.
 - Config path: **exe directory** `grid.json` — portable requirement, never `%APPDATA%`.
-- Sort flow: `enum_desktop_icons()` → `Classifier::classify_path()` → `snap_icon_to_grid()` → `assign()` → save.
-- Drag sync: background thread polls icon positions every 1s, `grid_at(x,y)` hit-test → `assign()`/`unassign()`.
-- Restore: `set_icon_pos()` for each `original_positions` entry → clear members → save.
-- System icons (此电脑/回收站/网络/控制面板) are skipped via `is_system_icon()`.
-- **NEVER run sort/restore against the real desktop during tests** — use `tempfile::tempdir()` fixtures only.
-
-## Right-click menu
-
-- `WH_MOUSE_LL` hook (`context_menu.cpp`) detects `WM_RBUTTONUP` over `SysListView32`.
-- Posts `WM_USER+1` to a hidden message-only window; menu shown there via `TrackPopupMenu`.
-- Actions: 1=sort, 2=restore, 3=toggle-grid → Rust callback via `MenuAction`.
-- Requires a Win32 message loop (`native::run_message_loop()`) — main.rs runs it.
-- Hook and callback are unloaded on exit; zero registry writes.
-
-## Pet
-
-- GDI layered window, 180×200, floating animation via `SetTimer` (80ms).
-- Click toggles status bubble; callback refreshes text from `Sorter` (last sort, grid count, assigned count, uptime).
-- No Ollama, no HTTP, no input box — status indicator only.
+- `GridConfig` (`core/src/grid.rs`): `grids: Vec<Grid>`, `theme: String` (theme id), `language: String` (`"zh"`/`"en"`), `visible: bool` (global overlay switch).
+- `Grid`: `id`, `title`, `left/top/right/bottom` (virtual-screen physical pixels), `visible`, `items: Vec<GridItem>`.
+- `GridItem`: `name` (display label, `.lnk`/`.exe` stripped), `path` (absolute path; dedup case-insensitive per grid).
+- `GridConfig::create_grid` cascades new grids inside the primary screen; ids are `grid-N`.
+- Themes live in `core/src/theme.rs` (`THEMES`, `theme_by_id`): fill / border / title / text / hover RGBA. Rust maps the active theme to `YD_GRID_THEME` and calls `yd_grid_window_set_theme`.
+- Language (`zh` / `en`) affects settings window labels, tray menu, grid right-click menu and Rust status messages.
+- Settings callbacks (`SettingsEvent`, `SETTINGS_ACTION_*`): select/new/rename/delete/toggle grid, add/remove item, set theme, set language, toggle overlay, quit.
+- Grid overlay callbacks (`GridEvent`, `GRID_EVENT_*`): rect changed, hide grid, remove item, new grid, open settings. Dropped files arrive via `yd_grid_window_set_drop_callback`.
+- Overlay behaviors: title strip drags, edges/corners resize, items double-click launch, files drop onto grid to add, right-click menu (new grid / remove item / open settings / hide grid). Grids docked to a monitor edge collapse to a handle.
+- `app/src/store.rs` holds all grid/item CRUD and persistence; `main.rs` only wires callbacks to native.
+- Native layer never touches desktop `SysListView32` and never repositions real desktop icons.
 
 ## Conventions
 
-- Directory names ASCII/English (user preference); UI copy in Chinese.
-- C++ source ASCII-only; Rust comments may be Chinese.
+- Directory names ASCII/English (user preference); UI copy in Chinese and English (language switchable).
+- C++ source ASCII-only comments; Rust comments may be Chinese.
 - No new dependencies without checking `cargo clippy --workspace` first.
 - `Cargo.lock` is gitignored (application repo; regenerate on build).
 - Git remote: `origin` → `https://github.com/yumoz/YuDesktop.git`; default branch `master`.
@@ -82,5 +74,5 @@ RUSTFLAGS='-C target-feature=+crt-static' cargo build --release -p yudesktop-app
 
 - `legacy/java/` — old MyBatis demo (Maven, Java 24, 44 tests).
 - `docs/00-yudesktop-migration-plan.md` — Java→YuDesktop migration plan.
-- `docs/01-native-grid-refactor-plan.md` — Tauri→native grid refactor plan (this version).
+- `docs/01-native-grid-refactor-plan.md` — earlier native grid refactor plan (historical).
 - `legacy/docs/` — old docs and `WORK_LOG.md`.
