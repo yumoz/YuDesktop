@@ -293,6 +293,28 @@ impl GridStore {
         Ok(Some((collapsed, title)))
     }
 
+    /// 重命名可见格子，返回新标题。
+    pub fn rename_visible_grid(
+        &mut self,
+        visible_index: usize,
+        title: &str,
+    ) -> Result<Option<String>, String> {
+        let id = match self.config.visible_grids().get(visible_index) {
+            Some(g) => g.id.clone(),
+            None => return Ok(None),
+        };
+        self.config
+            .rename_grid(&id, title)
+            .map_err(|e| self.error_text(e))?;
+        let new_title = self
+            .config
+            .grid_by_id(&id)
+            .map(|g| g.title.clone())
+            .unwrap_or_default();
+        self.save()?;
+        Ok(Some(new_title))
+    }
+
     /// 对可见格子内项目排序，返回（项目数量, 标题）。
     pub fn sort_items_visible(
         &mut self,
@@ -619,6 +641,12 @@ mod tests {
         let (collapsed, _) = s.toggle_visible_collapsed(0).unwrap().unwrap();
         assert!(collapsed);
         assert!(s.config.grids[0].collapsed);
+
+        let renamed = s.rename_visible_grid(0, "  常用  ").unwrap();
+        assert_eq!(renamed.as_deref(), Some("常用"));
+        assert_eq!(s.config.grids[0].title, "常用");
+        assert!(s.rename_visible_grid(0, "   ").is_err());
+        assert!(s.rename_visible_grid(9, "x").unwrap().is_none());
 
         let mut names = Vec::new();
         for n in ["b.txt", "a.txt"] {

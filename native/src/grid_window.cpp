@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -38,6 +39,7 @@ int g_height = 0;
 int g_lang = 0;
 YD_GRID_CALLBACK g_event_cb = nullptr;
 YD_GRID_DROP_CALLBACK g_drop_cb = nullptr;
+YD_GRID_RENAME_CALLBACK g_rename_cb = nullptr;
 
 YD_GRID_THEME g_theme = {90, 140, 220, 34, 110, 165, 240, 185, 245, 249, 255, 245,
                          245, 249, 255, 235, 150, 195, 255, 62};
@@ -53,8 +55,8 @@ BYTE* g_bits = nullptr;
 /* Base sizes at 96 DPI; scaled once at window creation (physical pixels). */
 int g_title_h = 26;
 int g_edge = 6;
-int g_min_w = 140;
-int g_min_h = 90;
+int g_min_w = 240;
+int g_min_h = 160;
 int g_font_h = -14;
 int g_item_font_h = -12;
 int g_pad_x = 8;
@@ -69,6 +71,14 @@ int g_handle_grip_len = 26;
 int g_dock_delay_ms = 450;
 int g_title_btn_w = 26;
 
+/* Minimized (collapsed) status panel metrics (scaled). */
+int g_mini_body_h = 150;
+int g_stat_font_h = -22;
+int g_stat_text_h = 26;
+int g_mini_line_h = 17;
+int g_mini_line_gap = 2;
+double g_ui_scale = 1.0;
+
 /* Item tile metrics (scaled). */
 int g_icon_px = 40;
 int g_item_cell_w = 82;
@@ -80,8 +90,38 @@ int g_corner_pad = 6;
 HFONT g_title_font = nullptr;
 HFONT g_item_font = nullptr;
 HFONT g_symbol_font = nullptr;
+HFONT g_stat_font = nullptr;
 
 constexpr UINT_PTR YD_TIMER_DOCK = 1;
+constexpr UINT_PTR YD_TIMER_STATUS = 2;
+
+/* Live system stats shown on minimized (collapsed) grids. */
+struct SystemStats {
+    bool valid = false;
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    int hour = 0;
+    int minute = 0;
+    int second = 0;
+    int weekday = 0;
+    double cpu_pct = 0.0;
+    unsigned long long mem_total_mb = 0;
+    unsigned long long mem_used_mb = 0;
+    int mem_pct = 0;
+    unsigned long long disk_total_gb = 0;
+    unsigned long long disk_free_gb = 0;
+    int disk_pct = 0;
+    unsigned long long uptime_secs = 0;
+    std::string cpu_name;
+    std::string drive;
+};
+SystemStats g_stats;
+bool g_cpu_sample_valid = false;
+unsigned long long g_prev_idle = 0;
+unsigned long long g_prev_kernel = 0;
+unsigned long long g_prev_user = 0;
+std::string g_cpu_name;
 
 struct GridItem {
     std::string name;
@@ -518,6 +558,18 @@ void display_rect(const GridRect& g, int* out_l, int* out_t, int* out_r, int* ou
     int t = g.top;
     int r = g.right;
     int b = g.bottom;
+    /* Never shrink below the minimum usable size. */
+    if (r - l < g_min_w) r = l + g_min_w;
+    if (b - t < g_min_h) b = t + g_min_h;
+    if (g.collapsed) {
+        /* Minimized: fixed compact status panel (time/date/system stats). */
+        b = t + g_title_h + g_mini_body_h;
+        *out_l = l;
+        *out_t = t;
+        *out_r = r;
+        *out_b = b;
+        return;
+    }
     if (g.dock != 0 && g.slide > 0.0) {
         const int w = r - l;
         const int h = b - t;
@@ -554,9 +606,6 @@ void display_rect(const GridRect& g, int* out_l, int* out_t, int* out_r, int* ou
             default:
                 break;
         }
-    }
-    if (g.collapsed) {
-        b = t + g_title_h;
     }
     *out_l = l;
     *out_t = t;
@@ -698,6 +747,201 @@ void launch_path(const std::string& utf8) {
     if (reinterpret_cast<INT_PTR>(r) <= 32) MessageBeep(MB_ICONWARNING);
 }
 
+/* ---- system stats (for minimized status panel) ---- */
+
+unsigned long long filetime_u64(const FILETIME& ft) {
+    ULARGE_INTEGER u;
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    return u.QuadPart;
+}
+
+std::string read_cpu_name() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", 0, KEY_READ,
+                      &key) != ERROR_SUCCESS) {
+        return std::string();
+    }
+    wchar_t buf[256] = {0};
+    DWORD size = sizeof(buf);
+    DWORD type = 0;
+    std::string out;
+    if (RegQueryValueExW(key, L"ProcessorNameString", nullptr, &type, reinterpret_cast<LPBYTE>(buf),
+                         &size) == ERROR_SUCCESS &&
+        type == REG_SZ) {
+        out = wide_to_utf8(buf);
+        while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) out.pop_back();
+        size_t start = 0;
+        while (start < out.size() && (out[start] == ' ' || out[start] == '\t')) ++start;
+        if (start > 0) out.erase(0, start);
+    }
+    RegCloseKey(key);
+    return out;
+}
+
+void update_system_stats() {
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
+    g_stats.year = st.wYear;
+    g_stats.month = st.wMonth;
+    g_stats.day = st.wDay;
+    g_stats.hour = st.wHour;
+    g_stats.minute = st.wMinute;
+    g_stats.second = st.wSecond;
+    g_stats.weekday = st.wDayOfWeek;
+
+    FILETIME idle = {}, kernel = {}, user = {};
+    if (GetSystemTimes(&idle, &kernel, &user)) {
+        const unsigned long long i = filetime_u64(idle);
+        const unsigned long long k = filetime_u64(kernel);
+        const unsigned long long u = filetime_u64(user);
+        if (g_cpu_sample_valid) {
+            const unsigned long long di = i - g_prev_idle;
+            const unsigned long long dk = k - g_prev_kernel;
+            const unsigned long long du = u - g_prev_user;
+            const unsigned long long total = dk + du;
+            const unsigned long long busy = total > di ? total - di : 0;
+            double pct = total > 0 ? (100.0 * static_cast<double>(busy) / static_cast<double>(total))
+                                   : 0.0;
+            g_stats.cpu_pct = std::clamp(pct, 0.0, 100.0);
+        }
+        g_prev_idle = i;
+        g_prev_kernel = k;
+        g_prev_user = u;
+        g_cpu_sample_valid = true;
+    }
+
+    MEMORYSTATUSEX ms = {};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        g_stats.mem_total_mb = ms.ullTotalPhys / (1024ULL * 1024ULL);
+        const unsigned long long avail_mb = ms.ullAvailPhys / (1024ULL * 1024ULL);
+        g_stats.mem_used_mb = g_stats.mem_total_mb > avail_mb ? g_stats.mem_total_mb - avail_mb : 0;
+        g_stats.mem_pct = static_cast<int>(ms.dwMemoryLoad);
+    }
+
+    wchar_t sysdir[MAX_PATH] = {0};
+    if (GetSystemDirectoryW(sysdir, MAX_PATH) >= 3) {
+        std::wstring root;
+        root.push_back(sysdir[0]);
+        root.push_back(L':');
+        root.push_back(L'\\');
+        ULARGE_INTEGER avail = {}, total = {}, free_bytes = {};
+        if (GetDiskFreeSpaceExW(root.c_str(), &avail, &total, &free_bytes)) {
+            g_stats.disk_total_gb = total.QuadPart / (1024ULL * 1024ULL * 1024ULL);
+            g_stats.disk_free_gb = free_bytes.QuadPart / (1024ULL * 1024ULL * 1024ULL);
+            g_stats.disk_pct =
+                total.QuadPart > 0
+                    ? static_cast<int>((total.QuadPart - free_bytes.QuadPart) * 100 /
+                                       total.QuadPart)
+                    : 0;
+        }
+        g_stats.drive = wide_to_utf8(root);
+    }
+
+    g_stats.uptime_secs = GetTickCount64() / 1000ULL;
+    if (g_stats.cpu_name.empty()) g_stats.cpu_name = g_cpu_name;
+    g_stats.valid = true;
+}
+
+void ensure_status_timer() {
+    if (!g_grid_hwnd) return;
+    bool any = false;
+    for (const auto& g : g_grids) {
+        if (g.collapsed) {
+            any = true;
+            break;
+        }
+    }
+    if (any) {
+        update_system_stats();
+        SetTimer(g_grid_hwnd, YD_TIMER_STATUS, 1000, nullptr);
+    } else {
+        KillTimer(g_grid_hwnd, YD_TIMER_STATUS);
+    }
+}
+
+void draw_status_panel(int l, int t, int r, int b) {
+    (void)b;
+    if (!g_stats.valid) return;
+    const int pad = g_pad_x + 2;
+    const int x = l + pad;
+    const int w = (r - l) - 2 * pad;
+    if (w < 30) return;
+    int y = t + g_title_h + g_item_gap;
+    const bool en = g_lang == 1;
+    char buf[256] = {0};
+
+    snprintf(buf, sizeof(buf), "%02d:%02d:%02d", g_stats.hour, g_stats.minute, g_stats.second);
+    draw_text_clipped(g_bits, g_width, g_height, x, y, buf, g_theme.title_r, g_theme.title_g,
+                      g_theme.title_b, g_theme.title_a, w, g_stat_text_h, false, g_stat_font);
+    y += g_stat_text_h;
+
+    static const char* kWeekZh[7] = {"周日", "周一", "周二", "周三", "周四", "周五", "周六"};
+    static const char* kWeekEn[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    const int wd = g_stats.weekday % 7;
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02d %s", g_stats.year, g_stats.month, g_stats.day,
+             en ? kWeekEn[wd] : kWeekZh[wd]);
+    draw_text_clipped(g_bits, g_width, g_height, x, y, buf, g_theme.text_r, g_theme.text_g,
+                      g_theme.text_b, g_theme.text_a, w, g_mini_line_h, false, g_item_font);
+    y += g_mini_line_h + g_mini_line_gap;
+
+    snprintf(buf, sizeof(buf), "CPU  %d%%", static_cast<int>(g_stats.cpu_pct + 0.5));
+    draw_text_clipped(g_bits, g_width, g_height, x, y, buf, g_theme.text_r, g_theme.text_g,
+                      g_theme.text_b, g_theme.text_a, w, g_mini_line_h, false, g_item_font);
+    y += g_mini_line_h;
+
+    if (en) {
+        snprintf(buf, sizeof(buf), "Memory  %llu / %llu MB  (%d%%)", g_stats.mem_used_mb,
+                 g_stats.mem_total_mb, g_stats.mem_pct);
+    } else {
+        snprintf(buf, sizeof(buf), "内存  %llu / %llu MB  (%d%%)", g_stats.mem_used_mb,
+                 g_stats.mem_total_mb, g_stats.mem_pct);
+    }
+    draw_text_clipped(g_bits, g_width, g_height, x, y, buf, g_theme.text_r, g_theme.text_g,
+                      g_theme.text_b, g_theme.text_a, w, g_mini_line_h, false, g_item_font);
+    y += g_mini_line_h;
+
+    if (en) {
+        snprintf(buf, sizeof(buf), "Disk %s  free %llu / %llu GB  (%d%%)", g_stats.drive.c_str(),
+                 g_stats.disk_free_gb, g_stats.disk_total_gb, g_stats.disk_pct);
+    } else {
+        snprintf(buf, sizeof(buf), "磁盘 %s  可用 %llu / %llu GB  (%d%%)", g_stats.drive.c_str(),
+                 g_stats.disk_free_gb, g_stats.disk_total_gb, g_stats.disk_pct);
+    }
+    draw_text_clipped(g_bits, g_width, g_height, x, y, buf, g_theme.text_r, g_theme.text_g,
+                      g_theme.text_b, g_theme.text_a, w, g_mini_line_h, false, g_item_font);
+    y += g_mini_line_h;
+
+    const unsigned long long up = g_stats.uptime_secs;
+    const unsigned long long days = up / 86400ULL;
+    const int hh = static_cast<int>((up % 86400ULL) / 3600ULL);
+    const int mm = static_cast<int>((up % 3600ULL) / 60ULL);
+    const int ss = static_cast<int>(up % 60ULL);
+    if (days > 0) {
+        if (en) {
+            snprintf(buf, sizeof(buf), "Uptime  %llud %02d:%02d:%02d", days, hh, mm, ss);
+        } else {
+            snprintf(buf, sizeof(buf), "运行时间  %llu天 %02d:%02d:%02d", days, hh, mm, ss);
+        }
+    } else if (en) {
+        snprintf(buf, sizeof(buf), "Uptime  %02d:%02d:%02d", hh, mm, ss);
+    } else {
+        snprintf(buf, sizeof(buf), "运行时间  %02d:%02d:%02d", hh, mm, ss);
+    }
+    draw_text_clipped(g_bits, g_width, g_height, x, y, buf, g_theme.text_r, g_theme.text_g,
+                      g_theme.text_b, g_theme.text_a, w, g_mini_line_h, false, g_item_font);
+    y += g_mini_line_h;
+
+    if (!g_stats.cpu_name.empty()) {
+        y += g_mini_line_gap;
+        draw_text_clipped(g_bits, g_width, g_height, x, y, g_stats.cpu_name.c_str(),
+                          g_theme.text_r, g_theme.text_g, g_theme.text_b, g_theme.text_a, w,
+                          g_mini_line_h, false, g_item_font);
+    }
+}
+
 /* Render all grids into the layered window using UpdateLayeredWindow. */
 void render() {
     if (!g_grid_hwnd || !g_mem_dc || !g_bits || g_width <= 0 || g_height <= 0) return;
@@ -762,31 +1006,34 @@ void render() {
                               g_theme.title_r, g_theme.title_g, g_theme.title_b,
                               g_theme.title_a, btn_w, g_title_h - 4, true, g_symbol_font);
 
-            /* Items (hidden while the grid is collapsed) */
-            const int count = g.collapsed ? 0 : static_cast<int>(g.items.size());
-            for (int ii = 0; ii < count; ++ii) {
-                int cx = 0, cy = 0;
-                if (!item_cell_rect(l, t, r, b, count, ii, &cx, &cy)) break;
-                const bool hovered =
-                    g_hover_grid == static_cast<int>(gi) && g_hover_item == ii;
-                if (hovered) {
-                    fill_round_rect(g_bits, g_width, g_height, cx + 2, cy + 1,
-                                    cx + g_item_cell_w - 2, cy + g_item_cell_h - 1, 8.0,
-                                    g_theme.hover_r, g_theme.hover_g, g_theme.hover_b,
-                                    g_theme.hover_a);
+            if (g.collapsed) {
+                draw_status_panel(l, t, r, b);
+            } else {
+                const int count = static_cast<int>(g.items.size());
+                for (int ii = 0; ii < count; ++ii) {
+                    int cx = 0, cy = 0;
+                    if (!item_cell_rect(l, t, r, b, count, ii, &cx, &cy)) break;
+                    const bool hovered =
+                        g_hover_grid == static_cast<int>(gi) && g_hover_item == ii;
+                    if (hovered) {
+                        fill_round_rect(g_bits, g_width, g_height, cx + 2, cy + 1,
+                                        cx + g_item_cell_w - 2, cy + g_item_cell_h - 1, 8.0,
+                                        g_theme.hover_r, g_theme.hover_g, g_theme.hover_b,
+                                        g_theme.hover_a);
+                    }
+                    const IconEntry* icon = get_icon(g.items[static_cast<size_t>(ii)].path);
+                    const int ix = cx + (g_item_cell_w - g_icon_px) / 2;
+                    const int iy = cy + g_item_gap;
+                    if (icon && !icon->rgba.empty()) {
+                        draw_icon_rgba(g_bits, g_width, g_height, ix, iy, icon->rgba, g_icon_px);
+                    }
+                    const int ly = iy + g_icon_px + 2;
+                    draw_text_clipped(g_bits, g_width, g_height, cx + 3, ly,
+                                      g.items[static_cast<size_t>(ii)].name.c_str(),
+                                      g_theme.text_r, g_theme.text_g, g_theme.text_b,
+                                      g_theme.text_a, g_item_cell_w - 6, g_label_h, true,
+                                      g_item_font);
                 }
-                const IconEntry* icon = get_icon(g.items[static_cast<size_t>(ii)].path);
-                const int ix = cx + (g_item_cell_w - g_icon_px) / 2;
-                const int iy = cy + g_item_gap;
-                if (icon && !icon->rgba.empty()) {
-                    draw_icon_rgba(g_bits, g_width, g_height, ix, iy, icon->rgba, g_icon_px);
-                }
-                const int ly = iy + g_icon_px + 2;
-                draw_text_clipped(g_bits, g_width, g_height, cx + 3, ly,
-                                  g.items[static_cast<size_t>(ii)].name.c_str(),
-                                  g_theme.text_r, g_theme.text_g, g_theme.text_b,
-                                  g_theme.text_a, g_item_cell_w - 6, g_label_h, true,
-                                  g_item_font);
             }
         } else {
             /* Collapsed handle grip: short bright bar centered on the strip. */
@@ -874,6 +1121,148 @@ bool point_to_client(POINT screen_pt, int* cx, int* cy) {
     return true;
 }
 
+/* ---- modal text input dialog (grid rename) ---- */
+
+int DS(int v) {
+    int r = static_cast<int>(v * g_ui_scale + 0.5);
+    return r > 0 ? r : 1;
+}
+
+struct InputBoxState {
+    HWND hwnd = nullptr;
+    HWND edit = nullptr;
+    std::wstring initial;
+    std::wstring result;
+    bool accepted = false;
+};
+
+std::wstring window_edit_text(HWND edit) {
+    if (!edit) return std::wstring();
+    int len = GetWindowTextLengthW(edit);
+    if (len <= 0) return std::wstring();
+    std::wstring buf(static_cast<size_t>(len + 1), L'\0');
+    int got = GetWindowTextW(edit, buf.data(), len + 1);
+    if (got < 0) got = 0;
+    buf.resize(static_cast<size_t>(got));
+    return buf;
+}
+
+LRESULT CALLBACK input_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    InputBoxState* st = reinterpret_cast<InputBoxState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    switch (msg) {
+        case WM_NCCREATE: {
+            CREATESTRUCTW* cs = reinterpret_cast<CREATESTRUCTW*>(lparam);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            return TRUE;
+        }
+        case WM_CREATE: {
+            st = reinterpret_cast<InputBoxState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+            if (!st) return -1;
+            st->hwnd = hwnd;
+            HINSTANCE inst = GetModuleHandleW(nullptr);
+            st->edit = CreateWindowExW(
+                0, L"EDIT", st->initial.c_str(), WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+                DS(14), DS(16), DS(352), DS(26), hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(3)), inst, nullptr);
+            HWND ok = CreateWindowExW(
+                0, L"BUTTON", g_lang == 1 ? L"OK" : L"确定",
+                WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | WS_TABSTOP, DS(206), DS(58), DS(76),
+                DS(28), hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), inst, nullptr);
+            HWND cancel = CreateWindowExW(
+                0, L"BUTTON", g_lang == 1 ? L"Cancel" : L"取消",
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP, DS(290), DS(58), DS(76),
+                DS(28), hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), inst,
+                nullptr);
+            if (g_item_font) {
+                SendMessageW(st->edit, WM_SETFONT, reinterpret_cast<WPARAM>(g_item_font), TRUE);
+                SendMessageW(ok, WM_SETFONT, reinterpret_cast<WPARAM>(g_item_font), TRUE);
+                SendMessageW(cancel, WM_SETFONT, reinterpret_cast<WPARAM>(g_item_font), TRUE);
+            }
+            SetFocus(st->edit);
+            SendMessageW(st->edit, EM_SETSEL, 0, -1);
+            return 0;
+        }
+        case WM_COMMAND: {
+            const int id = LOWORD(wparam);
+            if (id == IDOK) {
+                if (st && st->edit) {
+                    st->result = window_edit_text(st->edit);
+                    st->accepted = true;
+                }
+                DestroyWindow(hwnd);
+            } else if (id == IDCANCEL) {
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        }
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            if (st) st->hwnd = nullptr;
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+bool ask_text(HWND owner, const std::wstring& title, const std::wstring& initial,
+              std::string& out_utf8) {
+    static bool registered = false;
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    if (!registered) {
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = input_proc;
+        wc.hInstance = inst;
+        wc.lpszClassName = L"YuDesktopInputBox";
+        wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        RegisterClassW(&wc);
+        registered = true;
+    }
+    InputBoxState st;
+    st.initial = initial;
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    RECT rc = {0, 0, DS(380), DS(102)};
+    AdjustWindowRectEx(&rc, style, FALSE, 0);
+    const int w = rc.right - rc.left;
+    const int h = rc.bottom - rc.top;
+    int x = 0, y = 0;
+    if (owner && IsWindow(owner)) {
+        RECT orc = {};
+        GetWindowRect(owner, &orc);
+        x = orc.left + ((orc.right - orc.left) - w) / 2;
+        y = orc.top + ((orc.bottom - orc.top) - h) / 2;
+    } else {
+        x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+        y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+    }
+    HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"YuDesktopInputBox", title.c_str(), style, x,
+                                y, w, h, owner, nullptr, inst, &st);
+    if (!hwnd) return false;
+    if (owner && IsWindow(owner)) EnableWindow(owner, FALSE);
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+    if (st.edit) {
+        SetFocus(st.edit);
+        SendMessageW(st.edit, EM_SETSEL, 0, -1);
+    }
+    MSG msg;
+    while (IsWindow(hwnd) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(hwnd, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (owner && IsWindow(owner)) {
+        EnableWindow(owner, TRUE);
+        SetForegroundWindow(owner);
+    }
+    if (st.accepted) out_utf8 = wide_to_utf8(st.result);
+    return st.accepted;
+}
+
 void show_grid_menu(int index, int item, POINT cursor) {
     const bool en = g_lang == 1;
     static const wchar_t* kThemeZh[6] = {L"海蓝", L"暗夜", L"薄荷", L"樱花", L"琥珀", L"毛玻璃"};
@@ -917,7 +1306,8 @@ void show_grid_menu(int index, int item, POINT cursor) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     if (item >= 0) AppendMenuW(menu, MF_STRING, 2, en ? L"Remove from grid" : L"从格子移除");
     AppendMenuW(menu, MF_STRING, 3, en ? L"Open settings" : L"打开设置");
-    AppendMenuW(menu, MF_STRING, 6, en ? L"Collapse / expand" : L"折叠 / 展开");
+    AppendMenuW(menu, MF_STRING, 7, en ? L"Rename" : L"重命名");
+    AppendMenuW(menu, MF_STRING, 6, en ? L"Collapse / minimize" : L"折叠 / 最小化");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 4, en ? L"Delete this grid" : L"删除此格子");
 
@@ -959,6 +1349,17 @@ void show_grid_menu(int index, int item, POINT cursor) {
         case 6:
             g_event_cb(3, index, 0, 0, 0, 0);
             break;
+        case 7: {
+            if (index < 0 || index >= static_cast<int>(g_grids.size()) || !g_rename_cb) break;
+            std::wstring cur = utf8_to_wide(g_grids[static_cast<size_t>(index)].title);
+            std::string new_title;
+            if (ask_text(g_grid_hwnd, en ? L"Rename grid" : L"重命名格子", cur, new_title)) {
+                if (!new_title.empty() && new_title != g_grids[static_cast<size_t>(index)].title) {
+                    g_rename_cb(index, new_title.c_str());
+                }
+            }
+            break;
+        }
         case 31:
             g_event_cb(14, index, 0, 0, 0, 0);
             break;
@@ -1064,6 +1465,11 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         case WM_TIMER:
             if (wparam == YD_TIMER_DOCK) {
                 dock_tick();
+                return 0;
+            }
+            if (wparam == YD_TIMER_STATUS) {
+                update_system_stats();
+                render();
                 return 0;
             }
             break;
@@ -1310,6 +1716,7 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         }
         case WM_DESTROY:
             KillTimer(hwnd, YD_TIMER_DOCK);
+            KillTimer(hwnd, YD_TIMER_STATUS);
             if (g_grid_hwnd == hwnd) g_grid_hwnd = nullptr;
             return 0;
         default:
@@ -1348,10 +1755,11 @@ int yd_grid_window_create(void) {
         int dpi = GetDeviceCaps(screen, LOGPIXELSX);
         double s = dpi > 0 ? dpi / 96.0 : 1.0;
         auto sc = [s](int v) { return static_cast<int>(v * s + 0.5); };
+        g_ui_scale = s;
         g_title_h = sc(26);
         g_edge = sc(6);
-        g_min_w = sc(140);
-        g_min_h = sc(90);
+        g_min_w = sc(240);
+        g_min_h = sc(160);
         g_font_h = -sc(14);
         g_item_font_h = -sc(12);
         g_pad_x = sc(8);
@@ -1370,6 +1778,11 @@ int yd_grid_window_create(void) {
         g_label_h = sc(17);
         g_corner_pad = sc(6);
         g_title_btn_w = sc(26);
+        g_mini_body_h = sc(150);
+        g_stat_font_h = -sc(22);
+        g_stat_text_h = sc(26);
+        g_mini_line_h = sc(17);
+        g_mini_line_gap = sc(2);
     }
     g_title_font = CreateFontW(g_font_h, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
@@ -1380,6 +1793,10 @@ int yd_grid_window_create(void) {
     g_symbol_font = CreateFontW(g_font_h - 1, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                 CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI Symbol");
+    g_stat_font = CreateFontW(g_stat_font_h, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei");
+    g_cpu_name = read_cpu_name();
 
     BITMAPINFO bmi = {};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -1442,6 +1859,10 @@ void yd_grid_window_destroy(void) {
         DeleteObject(g_symbol_font);
         g_symbol_font = nullptr;
     }
+    if (g_stat_font) {
+        DeleteObject(g_stat_font);
+        g_stat_font = nullptr;
+    }
     g_canvas_old = nullptr;
     g_bits = nullptr;
     g_icons.clear();
@@ -1499,6 +1920,7 @@ int yd_grid_window_set_rects(const YD_GRID_RECT* rects, int count) {
         }
     }
     ensure_dock_timer();
+    ensure_status_timer();
     if (g_grid_hwnd) render();
     return 1;
 }
@@ -1543,14 +1965,20 @@ int yd_grid_window_set_visible(int visible) {
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         render();
         ensure_dock_timer();
+        ensure_status_timer();
     } else {
         KillTimer(g_grid_hwnd, YD_TIMER_DOCK);
+        KillTimer(g_grid_hwnd, YD_TIMER_STATUS);
     }
     return 1;
 }
 
 int yd_grid_window_set_language(int lang) {
-    g_lang = lang == 1 ? 1 : 0;
+    const int next = lang == 1 ? 1 : 0;
+    if (next != g_lang) {
+        g_lang = next;
+        if (g_grid_hwnd) render();
+    }
     return 1;
 }
 
@@ -1561,6 +1989,11 @@ int yd_grid_window_set_callback(YD_GRID_CALLBACK callback) {
 
 int yd_grid_window_set_drop_callback(YD_GRID_DROP_CALLBACK callback) {
     g_drop_cb = callback;
+    return 1;
+}
+
+int yd_grid_window_set_rename_callback(YD_GRID_RENAME_CALLBACK callback) {
+    g_rename_cb = callback;
     return 1;
 }
 

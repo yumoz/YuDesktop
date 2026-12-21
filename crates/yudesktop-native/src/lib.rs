@@ -24,6 +24,9 @@ unsafe extern "C" {
     fn yd_grid_window_set_drop_callback(
         callback: Option<unsafe extern "C" fn(c_int, *const c_char)>,
     ) -> c_int;
+    fn yd_grid_window_set_rename_callback(
+        callback: Option<unsafe extern "C" fn(c_int, *const c_char)>,
+    ) -> c_int;
     fn yd_primary_screen_rect(
         out_x: *mut c_int,
         out_y: *mut c_int,
@@ -47,6 +50,7 @@ unsafe extern "C" {
     fn yd_settings_set_opacity(percent: c_int);
     fn yd_settings_set_autostart(enabled: c_int);
     fn yd_settings_set_version(text: *const c_char);
+    fn yd_settings_set_changelog(text: *const c_char);
     fn yd_settings_end_update();
     fn yd_settings_set_status(text: *const c_char);
     fn yd_autostart_is_enabled() -> c_int;
@@ -354,6 +358,47 @@ pub fn grid_window_clear_drop_callback() {
     }
 }
 
+static RENAME_CALLBACK: std::sync::atomic::AtomicPtr<()> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+unsafe extern "C" fn rename_callback_bridge(grid_index: c_int, title: *const c_char) {
+    let ptr = RENAME_CALLBACK.load(std::sync::atomic::Ordering::SeqCst);
+    if ptr.is_null() || title.is_null() {
+        return;
+    }
+    let cb = &*(ptr as *const Box<dyn Fn(i32, String) + Send + Sync>);
+    let title = CStr::from_ptr(title).to_string_lossy().into_owned();
+    cb(grid_index, title);
+}
+
+/// 设置“重命名格子”回调（格子菜单输入框确认后调用）。
+pub fn grid_window_set_rename_callback<F>(callback: F) -> Result<(), NativeError>
+where
+    F: Fn(i32, String) + Send + Sync + 'static,
+{
+    let boxed: Box<Box<dyn Fn(i32, String) + Send + Sync>> = Box::new(Box::new(callback));
+    let ptr = Box::into_raw(boxed) as *mut ();
+    RENAME_CALLBACK.store(ptr, std::sync::atomic::Ordering::SeqCst);
+    if unsafe { yd_grid_window_set_rename_callback(Some(rename_callback_bridge)) } == 1 {
+        Ok(())
+    } else {
+        RENAME_CALLBACK.store(std::ptr::null_mut(), std::sync::atomic::Ordering::SeqCst);
+        Err(NativeError::Win32(-1))
+    }
+}
+
+/// 清除重命名回调（释放闭包）。
+pub fn grid_window_clear_rename_callback() {
+    let ptr = RENAME_CALLBACK.swap(std::ptr::null_mut(), std::sync::atomic::Ordering::SeqCst);
+    if !ptr.is_null() {
+        unsafe {
+            drop(Box::from_raw(
+                ptr as *mut Box<dyn Fn(i32, String) + Send + Sync>,
+            ))
+        };
+    }
+}
+
 /// 获取 Windows 桌面目录。
 pub fn desktop_dir() -> Result<PathBuf, NativeError> {
     let mut ptr: *mut c_char = std::ptr::null_mut();
@@ -608,6 +653,12 @@ pub fn settings_set_autostart(enabled: bool) {
 pub fn settings_set_version(text: &str) {
     if let Ok(c) = to_cstring(text) {
         unsafe { yd_settings_set_version(c.as_ptr()) }
+    }
+}
+
+pub fn settings_set_changelog(text: &str) {
+    if let Ok(c) = to_cstring(text) {
+        unsafe { yd_settings_set_changelog(c.as_ptr()) }
     }
 }
 

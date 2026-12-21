@@ -91,6 +91,10 @@ YD_API int yd_grid_window_set_callback(YD_GRID_CALLBACK callback);
 typedef void (*YD_GRID_DROP_CALLBACK)(int grid_index, const char* path);
 YD_API int yd_grid_window_set_drop_callback(YD_GRID_DROP_CALLBACK callback);
 
+/* Rename requested from the grid menu: called with the new title (UTF-8). */
+typedef void (*YD_GRID_RENAME_CALLBACK)(int grid_index, const char* title);
+YD_API int yd_grid_window_set_rename_callback(YD_GRID_RENAME_CALLBACK callback);
+
 /* Primary monitor rect in physical pixels. */
 YD_API int yd_primary_screen_rect(int* out_x, int* out_y, int* out_w, int* out_h);
 
@@ -149,6 +153,7 @@ YD_API void yd_settings_set_language(int lang);
 YD_API void yd_settings_set_opacity(int percent);
 YD_API void yd_settings_set_autostart(int enabled);
 YD_API void yd_settings_set_version(const char* text);
+YD_API void yd_settings_set_changelog(const char* text);
 YD_API void yd_settings_end_update(void);
 YD_API void yd_settings_set_status(const char* text);
 

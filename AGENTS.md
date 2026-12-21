@@ -26,7 +26,8 @@ native/                     C++17 + Win32:
 - `build.rs` compiles C++ into a **static lib** with the `cc` crate — no DLL distribution.
 - **Grids are self-contained containers**: `items: [{name, path}]` point at files.
 - **Adding/dropping an item MOVES the file** (not copy) into `<exe dir>/grids/<grid-id>/`; no per-item wrapper folder. Removing an item / deleting a grid moves stored files back to Desktop when possible. **Never delete user files.** Launching uses `ShellExecuteW`.
-- **Settings window scope**: left/right layout with left nav 格子设置 (theme + opacity), 语言 (language), 启动 (run at Windows startup); right side shows the selected section. No grid list / new / rename / item management in settings. Do NOT add one-click sort/restore/desktop icon sync/pet/context-menu injection features.
+- **Settings window scope**: colorful gradient sidebar (app icon + version footer) with owner-drawn nav: 格子设置 (theme + opacity), 语言 (language), 启动 (run at Windows startup), 版本信息 (version/changelog panel); right side shows the selected section. No grid list / new / rename / item management in settings. Do NOT add one-click sort/restore/desktop icon sync/pet/context-menu injection features.
+- **Changelog**: `app/src/main.rs::changelog_text()` feeds both the settings version panel (`yd_settings_set_changelog`) and `<exe dir>/CHANGELOG.txt`, rewritten on startup (UTF-8 with BOM). Bump root `Cargo.toml` version together with the changelog entry.
 - **Opacity semantics**: `opacity` scales only grid chrome alpha (fill, border, hover highlight, divider); title text, item labels and icons stay fully opaque. `theme::scale_alpha` does the linear 0-100% mapping.
 - **Autostart**: `yd_autostart_is_enabled` / `yd_autostart_set` use `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `YuDesktop` (quoted exe path); disabling deletes the value. This is the only registry write in the app.
 - **Tests must never touch the real Desktop**: `GridStore::restore_dir` is `None` by default and set to `native::desktop_dir()` only in `main`; tests inject a tempdir.
@@ -63,9 +64,11 @@ RUSTFLAGS='-C target-feature=+crt-static' cargo build --release -p yudesktop-app
 - Language (`zh` / `en`) affects settings labels, tray menu, grid menu, note title and Rust status messages.
 - Settings callbacks (`SETTINGS_ACTION_*`): set theme (8), set language (9), toggle overlay (10), quit (11), set opacity (12).
 - Grid overlay callbacks (`GRID_EVENT_*`): 1 rect changed, 3 toggle collapse, 10 remove item, 11 open settings, 12 new grid, 13 new note, 14 sort items (index=visible grid, left=mode), 15 set theme (index), 16 set opacity (index percent), 17 delete grid (index). Dropped files arrive via `yd_grid_window_set_drop_callback`.
-- Overlay chrome: top-left collapse button (`▾`/`▸`), top-right settings menu (`⚙`) with 新建格子 / 新建便签 / 外观 (主题颜色 + 透明度 submenus) / 对齐排序 / 从格子移除 / 打开设置 / 折叠展开 / 删除此格子. Right-click opens the same menu. `yd_grid_window_set_appearance(theme_index, opacity)` feeds menu check marks.
+- Overlay chrome: top-left collapse/minimize button (`▾`/`▸`), top-right settings menu (`⚙`) with 新建格子 / 新建便签 / 外观 (主题颜色 + 透明度) / 对齐排序 / 从格子移除 / 打开设置 / 重命名 / 折叠最小化 / 删除此格子. Right-click opens the same menu. `yd_grid_window_set_appearance(theme_index, opacity)` feeds menu check marks. Rename opens a native modal input box and reports via `yd_grid_window_set_rename_callback`.
+- Minimize/status panel: collapsed grids use a fixed compact height (`g_title_h + g_mini_body_h`, scaled) and render live time, date/weekday, CPU %, memory, disk free/total and uptime plus CPU model. `YD_TIMER_STATUS` refreshes stats and re-renders every 1s while any grid is collapsed. Minimum resize size is 240x160 (`g_min_w`/`g_min_h`); grids cannot be shrunk without bound.
+- Edge auto-hide wins over the status panel: docked grids still slide to a thin edge bar (grip) instead of showing the status panel.
 - Auto-hide: dragging a grid within snap distance of any monitor edge (left/right/top/bottom) docks it; it slides to a thin edge bar when the pointer leaves and expands when the pointer enters the edge band (timer polling `dock_tick`).
-- Collapsed grid renders title strip only (`display_rect` clamps height to title height); dragging moves it, resize/items/drop disabled.
+- Collapsed grid renders title strip + status panel; dragging moves it, resize/items/drop disabled.
 - `app/src/store.rs` holds all CRUD/file-move logic; `main.rs` only wires callbacks to native.
 - Native layer never touches desktop `SysListView32` and never repositions real desktop icons.
 

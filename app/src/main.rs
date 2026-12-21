@@ -63,6 +63,41 @@ fn txt(lang: i32, zh: String, en: String) -> String {
     }
 }
 
+/// 当前版本升级内容（同时用于设置窗口「版本信息」面板与 CHANGELOG.txt）。
+fn changelog_text() -> String {
+    format!(
+        "YuDesktop v{version} 升级内容\n\
+         ============================\n\
+         1. 支持重命名格子：格子右上角菜单 → 重命名\n\
+         2. 设置左侧栏新增「版本信息」，右侧查看各版本升级内容；运行后自动在 exe 同目录生成 CHANGELOG.txt\n\
+         3. 适度美化设置界面：渐变彩色侧边栏、彩色图标导航、分区强调色与个性化布局\n\
+         4. 格子支持最小化（折叠）：固定紧凑尺寸显示即时时间日期、CPU、内存、磁盘与运行时间等系统状态；靠边仍自动隐藏\n\
+         5. 格子最小尺寸限制（240×160），避免被无限缩小\n\
+         \n\
+         v0.1.0\n\
+         ------\n\
+         - 桌面格子：新建/删除/排序/折叠/拖入文件移动进格子目录\n\
+         - 右上角外观菜单：主题颜色与透明度（仅作用于背景与边框）\n\
+         - 桌面便签、开机自启动、上下左右边缘自动隐藏\n\
+         - 应用图标（assets/yumoz.ico）与内嵌版本信息\n",
+        version = env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// 在 exe 同目录写入 CHANGELOG.txt，记录当前版本升级内容。
+fn write_changelog_file() {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("yudesktop-app.exe"));
+    let dir = exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let path = dir.join("CHANGELOG.txt");
+    let content = format!("\u{feff}{}", changelog_text());
+    if let Err(e) = std::fs::write(&path, content) {
+        log_line(&format!("写入 CHANGELOG.txt 失败：{e}"));
+    }
+}
+
 fn to_native_rect(g: &Grid) -> YdGridRect {
     let mut rect = YdGridRect {
         left: g.left,
@@ -213,6 +248,7 @@ fn refresh_settings_ui(store: &GridStore) {
     native::settings_set_theme(theme_idx as i32);
     native::settings_set_autostart(native::autostart_is_enabled());
     native::settings_set_version(&format!("YuDesktop v{}", env!("CARGO_PKG_VERSION")));
+    native::settings_set_changelog(&changelog_text());
     native::settings_end_update();
 }
 
@@ -231,6 +267,7 @@ fn main() {
     }
     let path = config_path();
     log_line(&format!("启动，配置：{}", path.display()));
+    write_changelog_file();
 
     let screen = native::primary_screen_rect().unwrap_or((0, 0, 1920, 1080));
     log_line(&format!("主屏区域: {:?}", screen));
@@ -421,6 +458,32 @@ fn main() {
             notify_status(&status);
         }) {
             log_line(&format!("格子交互回调安装失败：{}", e));
+        }
+    }
+
+    // 格子重命名回调（桌面格子菜单的输入框确认后调用）
+    {
+        let rn_store = Arc::clone(&store);
+        if let Err(e) = native::grid_window_set_rename_callback(move |grid_index, title| {
+            let mut status = String::new();
+            if let Ok(mut g) = rn_store.lock() {
+                let lang = g.lang();
+                match g.rename_visible_grid(grid_index.max(0) as usize, &title) {
+                    Ok(Some(new_title)) => {
+                        refresh_grid(&g);
+                        status = txt(
+                            lang,
+                            format!("已重命名为「{new_title}」"),
+                            format!("Renamed to \"{new_title}\""),
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(e) => status = e,
+                }
+            }
+            notify_status(&status);
+        }) {
+            log_line(&format!("重命名回调安装失败：{}", e));
         }
     }
 
@@ -631,6 +694,7 @@ fn main() {
     native::settings_destroy();
     native::grid_window_clear_callback();
     native::grid_window_clear_drop_callback();
+    native::grid_window_clear_rename_callback();
     native::grid_window_destroy();
     native::notes_clear_callback();
     native::notes_destroy_all();
