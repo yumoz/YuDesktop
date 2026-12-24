@@ -683,10 +683,6 @@ void paint_right(HDC dc, const RECT& client) {
     RECT shadow = {card.left + S(2), card.top + S(3), card.right + S(3), card.bottom + S(4)};
     fill_round(dc, shadow, S(18), RGB(211, 221, 241));
     fill_round(dc, card, S(18), kCardBg);
-
-    /* Colorful top accent strip on the card */
-    RECT strip = {card.left + S(24), card.top + S(12), card.right - S(24), card.top + S(16)};
-    fill_gradient(dc, strip, RGB(96, 165, 250), RGB(192, 132, 252), true);
 }
 
 void paint_background(HDC dc, const RECT& client) {
@@ -801,9 +797,7 @@ void create_controls(HWND hwnd) {
     g_lbl_build_info = make_control(IDC_LBL_BUILD_INFO, L"STATIC", L"", SS_LEFT, S(x0), S(202),
                                     S(right_w), S(64), g_font);
 
-    // Status + bottom actions
-    g_status = make_control(IDC_STATUS, L"STATIC", L"", SS_LEFT, S(x0), S(340), S(right_w), S(40),
-                            g_font);
+    // Bottom actions (no descriptive hint text in the right panel; controls are self-explanatory)
     g_btn_hide = make_control(IDC_BTN_HIDE, L"BUTTON", u.btn_hide, BS_OWNERDRAW, S(456), S(428),
                               S(116), S(34), g_font);
     g_btn_quit = make_control(IDC_BTN_QUIT, L"BUTTON", u.btn_quit, BS_OWNERDRAW, S(586), S(428),
@@ -1202,7 +1196,8 @@ void yd_settings_end_update(void) {
 }
 
 void yd_settings_set_status(const char* text) {
-    set_status_text(to_wide(text));
+    (void)text;
+    /* The right panel no longer shows hint/description text; callers still log status. */
 }
 
 }  // extern "C"

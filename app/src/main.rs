@@ -918,11 +918,6 @@ fn main() {
             apply_language(&g);
             refresh_notes(&g);
             refresh_settings_ui(&g);
-            notify_status(&txt(
-                g.lang(),
-                "就绪：设置中可修改主题/透明度/语言/音乐目录；格子右上角菜单可新建格子、便签、打开音乐播放器与硬件信息，拖到屏幕边缘自动隐藏".to_string(),
-                "Ready: adjust theme/opacity/language/music folder in settings; use the grid menu for new grid/note/music player/hardware info; drag a grid to a screen edge to auto-hide".to_string(),
-            ));
         }
         if start_hidden {
             log_line("开机自启动：已隐藏到系统托盘");
