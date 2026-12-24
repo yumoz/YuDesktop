@@ -17,13 +17,13 @@ use yudesktop_core::theme::{self, GridTheme};
 use yudesktop_native as native;
 use yudesktop_native::{
     GridEvent, NoteEvent, SettingsEvent, YdGridItemRef, YdGridRect, YdGridTheme, YdNote,
-    GRID_EVENT_DELETE_GRID, GRID_EVENT_DISPLAY_CHANGED, GRID_EVENT_NEW_GRID, GRID_EVENT_NEW_NOTE,
-    GRID_EVENT_OPEN_SETTINGS, GRID_EVENT_RECT_CHANGED, GRID_EVENT_REMOVE_ITEM,
-    GRID_EVENT_SET_OPACITY, GRID_EVENT_SET_THEME, GRID_EVENT_SORT_ITEMS,
-    GRID_EVENT_TOGGLE_COLLAPSE, NOTE_ACTION_DELETE, NOTE_ACTION_RECT, NOTE_ACTION_TEXT,
-    SETTINGS_ACTION_QUIT, SETTINGS_ACTION_SET_AUTOSTART, SETTINGS_ACTION_SET_LANGUAGE,
-    SETTINGS_ACTION_SET_MUSIC_DIR, SETTINGS_ACTION_SET_OPACITY, SETTINGS_ACTION_SET_THEME,
-    SETTINGS_ACTION_TOGGLE_OVERLAY,
+    GRID_EVENT_DELETE_GRID, GRID_EVENT_DISPLAY_CHANGED, GRID_EVENT_MOVE_ITEM, GRID_EVENT_NEW_GRID,
+    GRID_EVENT_NEW_NOTE, GRID_EVENT_OPEN_SETTINGS, GRID_EVENT_RECT_CHANGED, GRID_EVENT_REMOVE_ITEM,
+    GRID_EVENT_RESYNC_ITEMS, GRID_EVENT_SET_OPACITY, GRID_EVENT_SET_THEME, GRID_EVENT_SET_VIEW,
+    GRID_EVENT_SORT_ITEMS, GRID_EVENT_TOGGLE_COLLAPSE, NOTE_ACTION_DELETE, NOTE_ACTION_RECT,
+    NOTE_ACTION_TEXT, SETTINGS_ACTION_QUIT, SETTINGS_ACTION_SET_AUTOSTART,
+    SETTINGS_ACTION_SET_LANGUAGE, SETTINGS_ACTION_SET_MUSIC_DIR, SETTINGS_ACTION_SET_OPACITY,
+    SETTINGS_ACTION_SET_THEME, SETTINGS_ACTION_TOGGLE_OVERLAY,
 };
 
 /// 运行数据目录：`%LOCALAPPDATA%\YuDesktop`（C 盘用户目录，移动 exe 后仍可打开已归档格子）。
@@ -90,6 +90,15 @@ fn changelog_text() -> String {
     format!(
         "YuDesktop v{version} 升级内容\n\
          ============================\n\
+         1. 格子内项目支持直接拖动：拖到其它格子即移动到该格子，拖到格子外即移回桌面（拖动时显示悬浮卡片与目标提示）\n\
+         2. 同一格子内拖动项目可自由调整顺序，拖动时显示插入位置标记（图标网格与列表视图均支持）\n\
+         3. 新增列表视图：格子菜单「显示方式」可在「图标网格 / 列表」间切换，列表模式逐行显示图标与名称，超出高度可用滚轮滚动\n\
+         4. 格子内右键应用/文件/文件夹使用系统右键菜单，打开、打开方式、剪切/复制、创建快捷方式、删除、属性等操作与桌面及资源管理器一致（末尾保留「移回桌面」）\n\
+         5. 开机自启动（登录 Windows 后）默认隐藏到系统托盘，不再弹出设置窗口；取消勾选即恢复普通启动\n\
+         6. 应用名称统一为「YuDesktop」（托盘提示等不再附加「桌面格子」）\n\
+         \n\
+         v0.4.0\n\
+         ------\n\
          1. 设置界面改造：右侧渐变彩色背景与圆角卡片、彩色按钮；导航合并为「设置 / 语言 / 版本信息」\n\
          2. 格子透明度改为可拖动渐变色滑条，实时调整格子背景/边框透明度\n\
          3. 「版本信息」仅展示版本号与编译信息（目标平台、构建类型、Rust 版本、构建时间），不再显示文字块\n\
@@ -165,6 +174,7 @@ fn to_native_rect(g: &Grid) -> YdGridRect {
         right: g.right,
         bottom: g.bottom,
         collapsed: if g.collapsed { 1 } else { 0 },
+        view: g.view.code(),
         title: [0; 128],
     };
     let title = truncate_utf8(&g.title, 120);
@@ -326,6 +336,13 @@ fn main() {
     if !native::single_instance_acquire() {
         return;
     }
+    // 开机自启动（Run 键带 --autostart）时默认隐藏到托盘，不弹出设置窗口。
+    let start_hidden =
+        std::env::args().any(|a| a == "--autostart" || a == "--minimized" || a == "--tray");
+    // 旧版自启动命令没有 --autostart，启动时顺手改写为带参数的新命令。
+    if native::autostart_is_enabled() {
+        let _ = native::autostart_set(true);
+    }
     let data = data_dir();
     let _ = std::fs::create_dir_all(&data);
     match store::migrate_legacy_data(&exe_dir(), &data) {
@@ -486,6 +503,92 @@ fn main() {
                                 );
                             }
                             Ok(None) => {}
+                            Err(e) => status = e,
+                        }
+                    }
+                    GRID_EVENT_MOVE_ITEM => {
+                        if event.top < 0 {
+                            match g.remove_item_from_visible(
+                                event.index.max(0) as usize,
+                                event.left.max(0) as usize,
+                            ) {
+                                Ok(Some(rem)) => {
+                                    refresh_grid(&g);
+                                    status = txt(
+                                        lang,
+                                        format!("已将「{}」移回桌面", rem.name),
+                                        format!("Moved \"{}\" back to desktop", rem.name),
+                                    );
+                                }
+                                Ok(None) => {}
+                                Err(e) => status = e,
+                            }
+                        } else {
+                            match g.move_item_visible(
+                                event.index.max(0) as usize,
+                                event.left.max(0) as usize,
+                                event.top,
+                                event.right,
+                            ) {
+                                Ok(Some(out)) => {
+                                    refresh_grid(&g);
+                                    status = if out.reordered {
+                                        txt(
+                                            lang,
+                                            format!(
+                                                "「{}」中「{}」顺序已调整",
+                                                out.to_title, out.name
+                                            ),
+                                            format!(
+                                                "Reordered \"{}\" in \"{}\"",
+                                                out.name, out.to_title
+                                            ),
+                                        )
+                                    } else {
+                                        txt(
+                                            lang,
+                                            format!(
+                                                "已将「{}」从「{}」移到「{}」",
+                                                out.name, out.from_title, out.to_title
+                                            ),
+                                            format!(
+                                                "Moved \"{}\" from \"{}\" to \"{}\"",
+                                                out.name, out.from_title, out.to_title
+                                            ),
+                                        )
+                                    };
+                                }
+                                Ok(None) => {}
+                                Err(e) => status = e,
+                            }
+                        }
+                    }
+                    GRID_EVENT_SET_VIEW => {
+                        match g.set_view_visible(event.index.max(0) as usize, event.left) {
+                            Ok(Some((title, code))) => {
+                                refresh_grid(&g);
+                                status = if code == 1 {
+                                    txt(
+                                        lang,
+                                        format!("「{title}」已切换为列表视图"),
+                                        format!("\"{title}\" switched to list view"),
+                                    )
+                                } else {
+                                    txt(
+                                        lang,
+                                        format!("「{title}」已切换为图标视图"),
+                                        format!("\"{title}\" switched to icon view"),
+                                    )
+                                };
+                            }
+                            Ok(None) => {}
+                            Err(e) => status = e,
+                        }
+                    }
+                    GRID_EVENT_RESYNC_ITEMS => {
+                        match g.resync_visible_items(event.index.max(0) as usize) {
+                            Ok(true) => refresh_grid(&g),
+                            Ok(false) => {}
                             Err(e) => status = e,
                         }
                     }
@@ -820,7 +923,11 @@ fn main() {
                 "Ready: adjust theme/opacity/language/music folder in settings; use the grid menu for new grid/note/music player/hardware info; drag a grid to a screen edge to auto-hide".to_string(),
             ));
         }
-        native::settings_show();
+        if start_hidden {
+            log_line("开机自启动：已隐藏到系统托盘");
+        } else {
+            native::settings_show();
+        }
     } else {
         log_line("设置窗口创建失败");
     }

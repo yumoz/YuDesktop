@@ -121,10 +121,7 @@ fn main() {
     let _ = writeln!(rc, "    BLOCK \"040904b0\"");
     let _ = writeln!(rc, "    BEGIN");
     let _ = writeln!(rc, "      VALUE \"CompanyName\", \"yumoz\"");
-    let _ = writeln!(
-        rc,
-        "      VALUE \"FileDescription\", \"YuDesktop - desktop grid organizer\""
-    );
+    let _ = writeln!(rc, "      VALUE \"FileDescription\", \"YuDesktop\"");
     let _ = writeln!(rc, "      VALUE \"FileVersion\", \"{}\"", version);
     let _ = writeln!(rc, "      VALUE \"InternalName\", \"yudesktop-app\"");
     let _ = writeln!(

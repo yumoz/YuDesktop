@@ -22,6 +22,8 @@
 #include <mmsystem.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
+#include <shlguid.h>
 
 #include <cctype>
 #include <climits>
@@ -110,6 +112,8 @@ int g_item_cell_h = 72;
 int g_item_gap = 4;
 int g_label_h = 17;
 int g_corner_pad = 6;
+int g_list_row_h = 34;
+int g_list_icon_px = 22;
 
 HFONT g_title_font = nullptr;
 HFONT g_item_font = nullptr;
@@ -166,6 +170,9 @@ struct GridRect {
     double slide = 0.0;       /* 0 expanded .. 1 collapsed to handle strip */
     double slide_target = 0.0;
     DWORD leave_tick = 0;
+    /* Item display mode: icon grid or vertical list; list scroll = top row. */
+    bool list_view = false;
+    int list_scroll = 0;
 };
 
 /* Stored in client coordinates of the overlay window (virtual screen origin
@@ -233,6 +240,26 @@ int g_widget_hit_flags = 0;
 /* Hover state for item highlight. */
 int g_hover_grid = -1;
 int g_hover_item = -1;
+
+/* Item drag state: drag an item inside a grid, between grids, or out to the
+ * desktop (drop outside every grid). */
+int g_item_drag_grid = -1;
+int g_item_drag_item = -1;
+POINT g_item_drag_start = {0, 0};
+POINT g_item_drag_cur = {0, 0};
+bool g_item_drag_active = false;
+int g_item_drop_grid = -1; /* -1 = desktop / outside, otherwise target grid index */
+int g_item_drop_index = 0; /* insertion gap in the target grid */
+
+/* Low-level mouse hook used only to scroll overflowed list grids with the
+ * wheel (the overlay is never the foreground window). */
+HHOOK g_wheel_hook = nullptr;
+
+/* Active shell context menu objects (forward WM_INITMENUPOPUP / owner-draw
+ * messages while a shell menu is tracked) and COM init state. */
+IContextMenu2* g_shell_cm2 = nullptr;
+IContextMenu3* g_shell_cm3 = nullptr;
+bool g_com_inited = false;
 
 /* ---- interaction state ---- */
 enum Zone {
@@ -565,20 +592,21 @@ bool extract_icon_rgba(HICON hicon, int target, std::vector<BYTE>& out) {
     return true;
 }
 
-const IconEntry* get_icon(const std::string& path) {
+const IconEntry* get_icon(const std::string& path, int px) {
+    if (px <= 0) px = g_icon_px;
     for (const auto& e : g_icons) {
-        if (e.px == g_icon_px && e.path == path) return &e;
+        if (e.px == px && e.path == path) return &e;
     }
     IconEntry e;
     e.path = path;
-    e.px = g_icon_px;
+    e.px = px;
     std::wstring wpath = utf8_to_wide(path);
     if (!wpath.empty()) {
         SHFILEINFOW sfi = {};
         if (SHGetFileInfoW(wpath.c_str(), 0, &sfi, sizeof(sfi),
                            SHGFI_ICON | SHGFI_LARGEICON)) {
             if (sfi.hIcon) {
-                extract_icon_rgba(sfi.hIcon, g_icon_px, e.rgba);
+                extract_icon_rgba(sfi.hIcon, px, e.rgba);
                 DestroyIcon(sfi.hIcon);
             }
         }
@@ -588,7 +616,7 @@ const IconEntry* get_icon(const std::string& path) {
         if (SHGetFileInfoW(L"file", FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
                            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES)) {
             if (sfi.hIcon) {
-                extract_icon_rgba(sfi.hIcon, g_icon_px, e.rgba);
+                extract_icon_rgba(sfi.hIcon, px, e.rgba);
                 DestroyIcon(sfi.hIcon);
             }
         }
@@ -878,6 +906,31 @@ bool item_cell_rect(int l, int t, int r, int b, int item_count, int idx, int* ox
     return true;
 }
 
+/* ---- list view layout ---- */
+
+struct ListLayout {
+    int l = 0;
+    int r = 0;
+    int rows_top = 0;
+    int rows_bottom = 0;
+    int row_h = 1;
+    int visible_rows = 1;
+    int max_scroll = 0;
+};
+
+ListLayout list_layout(int l, int t, int r, int b, int count) {
+    ListLayout lay;
+    lay.l = l + g_corner_pad;
+    lay.r = r - g_corner_pad;
+    lay.rows_top = t + g_title_h + g_item_gap;
+    lay.rows_bottom = b - g_corner_pad;
+    lay.row_h = std::max(1, g_list_row_h);
+    const int avail = lay.rows_bottom - lay.rows_top;
+    lay.visible_rows = std::max(1, avail / lay.row_h);
+    lay.max_scroll = std::max(0, count - lay.visible_rows);
+    return lay;
+}
+
 int item_at(int grid_index, int x, int y) {
     if (grid_index < 0 || grid_index >= static_cast<int>(g_grids.size())) return -1;
     const GridRect& g = g_grids[static_cast<size_t>(grid_index)];
@@ -886,12 +939,55 @@ int item_at(int grid_index, int x, int y) {
     display_rect(g, &l, &t, &r, &b);
     if (y < t + g_title_h) return -1;
     const int count = static_cast<int>(g.items.size());
+    if (g.list_view) {
+        if (count <= 0) return -1;
+        ListLayout lay = list_layout(l, t, r, b, count);
+        if (x < lay.l || x >= lay.r || y < lay.rows_top || y >= lay.rows_bottom) return -1;
+        const int scroll = std::clamp(g.list_scroll, 0, lay.max_scroll);
+        const int rel = (y - lay.rows_top) / lay.row_h;
+        const int idx = scroll + rel;
+        if (rel < 0 || rel >= lay.visible_rows || idx < 0 || idx >= count) return -1;
+        return idx;
+    }
     for (int i = 0; i < count; ++i) {
         int cx = 0, cy = 0;
         if (!item_cell_rect(l, t, r, b, count, i, &cx, &cy)) break;
         if (x >= cx && x < cx + g_item_cell_w && y >= cy && y < cy + g_item_cell_h) return i;
     }
     return -1;
+}
+
+/* Insertion gap (0..count) for a drop at client point (x, y) inside a grid. */
+int item_drop_index(int grid_index, int x, int y) {
+    if (grid_index < 0 || grid_index >= static_cast<int>(g_grids.size())) return 0;
+    const GridRect& g = g_grids[static_cast<size_t>(grid_index)];
+    int l, t, r, b;
+    display_rect(g, &l, &t, &r, &b);
+    const int count = static_cast<int>(g.items.size());
+    if (g.list_view) {
+        ListLayout lay = list_layout(l, t, r, b, count);
+        const int scroll = std::clamp(g.list_scroll, 0, lay.max_scroll);
+        const int rel_y = y - lay.rows_top;
+        if (rel_y <= 0) return scroll;
+        int row = rel_y / lay.row_h;
+        const int frac = rel_y % lay.row_h;
+        if (row >= lay.visible_rows) return std::clamp(scroll + lay.visible_rows, 0, count);
+        int idx = scroll + row;
+        if (frac > lay.row_h / 2) idx += 1;
+        return std::clamp(idx, 0, count);
+    }
+    if (count <= 0) return 0;
+    ItemLayout lay = item_layout(l, t, r, b, count);
+    if (lay.cols < 1) return 0;
+    const int rel_x = x - lay.content_l;
+    const int rel_y = y - lay.content_t;
+    if (rel_y < 0 || rel_x < 0) return 0;
+    const int col = std::clamp(rel_x / g_item_cell_w, 0, lay.cols - 1);
+    const int row = std::max(0, rel_y / g_item_cell_h);
+    int idx = row * lay.cols + col;
+    const int cell_off = rel_x - col * g_item_cell_w;
+    if (cell_off > g_item_cell_w / 2 && idx < count) idx += 1;
+    return std::clamp(idx, 0, count);
 }
 
 int grid_index_at(int x, int y) {
@@ -1823,6 +1919,117 @@ WidgetHit widget_hit(int x, int y) {
 }
 
 /* Render all grids into the layered window using UpdateLayeredWindow. */
+int measure_text_px(const char* utf8, HFONT font) {
+    if (!utf8 || !*utf8) return 0;
+    std::wstring w = utf8_to_wide(utf8);
+    if (w.empty()) return 0;
+    HDC dc = GetDC(nullptr);
+    if (!dc) return 0;
+    HFONT old = static_cast<HFONT>(SelectObject(dc, font ? font : g_title_font));
+    SIZE sz = {0, 0};
+    GetTextExtentPoint32W(dc, w.c_str(), static_cast<int>(w.size()), &sz);
+    SelectObject(dc, old);
+    ReleaseDC(nullptr, dc);
+    return sz.cx;
+}
+
+/* Bright insertion bar showing where a dragged item will land. */
+void draw_drop_marker(int gi, int l, int t, int r, int b) {
+    if (gi < 0 || gi >= static_cast<int>(g_grids.size())) return;
+    const GridRect& g = g_grids[static_cast<size_t>(gi)];
+    const int count = static_cast<int>(g.items.size());
+    const int idx = std::clamp(g_item_drop_index, 0, count);
+    const int bw = std::max(2, static_cast<int>(3 * g_ui_scale + 0.5));
+
+    if (g.list_view) {
+        ListLayout lay = list_layout(l, t, r, b, count);
+        const int scroll = std::clamp(g.list_scroll, 0, lay.max_scroll);
+        const int rel = std::clamp(idx - scroll, 0, lay.visible_rows);
+        const int y = lay.rows_top + rel * lay.row_h;
+        fill_round_rect(g_bits, g_width, g_height, lay.l + 4, y - bw / 2, lay.r - 4,
+                        y + (bw + 1) / 2, bw * 0.5, 96, 210, 255, 235);
+        return;
+    }
+
+    ItemLayout lay = item_layout(l, t, r, b, count);
+    const int cols = std::max(1, lay.cols);
+    int col = idx % cols;
+    int row = idx / cols;
+    int x = lay.content_l + col * g_item_cell_w;
+    int y = lay.content_t + row * g_item_cell_h;
+    if (y + g_item_cell_h > lay.content_b + 2) {
+        /* Gap sits after the last visible row: place after the last item. */
+        int lx = 0, ly = 0;
+        if (count > 0 && item_cell_rect(l, t, r, b, count, count - 1, &lx, &ly)) {
+            x = lx + g_item_cell_w;
+            y = ly;
+        } else {
+            y = lay.content_t;
+        }
+    }
+    fill_round_rect(g_bits, g_width, g_height, x - bw / 2, y + 2, x + (bw + 1) / 2,
+                    y + g_item_cell_h - 2, bw * 0.5, 96, 210, 255, 235);
+}
+
+/* Floating card that follows the cursor while an item is being dragged. */
+void draw_item_drag_ghost() {
+    if (!g_item_drag_active) return;
+    if (g_item_drag_grid < 0 || g_item_drag_grid >= static_cast<int>(g_grids.size())) return;
+    const GridRect& g = g_grids[static_cast<size_t>(g_item_drag_grid)];
+    if (g_item_drag_item < 0 || g_item_drag_item >= static_cast<int>(g.items.size())) return;
+    const GridItem& it = g.items[static_cast<size_t>(g_item_drag_item)];
+
+    const int cw = wsc(190);
+    const int ch = wsc(36);
+    int gx = g_item_drag_cur.x + wsc(14);
+    int gy = g_item_drag_cur.y + wsc(14);
+    if (gx + cw > g_width) gx = g_item_drag_cur.x - cw - wsc(8);
+    if (gx < 0) gx = 0;
+    if (gy + ch > g_height) gy = g_item_drag_cur.y - ch - wsc(20);
+    if (gy < 0) gy = 0;
+
+    const double rad = g_radius * 0.7;
+    fill_round_rect(g_bits, g_width, g_height, gx + wsc(2), gy + wsc(3), gx + cw + wsc(2),
+                    gy + ch + wsc(3), rad, 0, 0, 0, 45);
+    fill_round_rect(g_bits, g_width, g_height, gx, gy, gx + cw, gy + ch, rad, g_theme.fill_r,
+                    g_theme.fill_g, g_theme.fill_b, 235);
+    stroke_round_rect(g_bits, g_width, g_height, gx, gy, gx + cw, gy + ch, rad, 2.0,
+                      g_theme.border_r, g_theme.border_g, g_theme.border_b, 245);
+    const IconEntry* icon = get_icon(it.path, g_list_icon_px);
+    if (icon && !icon->rgba.empty()) {
+        draw_icon_rgba(g_bits, g_width, g_height, gx + wsc(8), gy + (ch - g_list_icon_px) / 2,
+                       icon->rgba, g_list_icon_px);
+    }
+    const int tx = gx + wsc(8) + g_list_icon_px + wsc(8);
+    const int tw = gx + cw - tx - wsc(8);
+    draw_text_clipped(g_bits, g_width, g_height, tx, gy + wsc(4), it.name.c_str(),
+                      g_theme.text_r, g_theme.text_g, g_theme.text_b, g_theme.text_a, tw,
+                      ch - wsc(8), false, g_item_font);
+
+    /* Small hint pill below the card describing the drop action. */
+    const char* hint = nullptr;
+    if (g_item_drop_grid < 0) {
+        hint = g_lang == 1 ? "Move back to desktop" : "移回桌面";
+    } else if (g_item_drop_grid == g_item_drag_grid) {
+        hint = g_lang == 1 ? "Reorder in grid" : "调整顺序";
+    } else if (g_item_drop_grid < static_cast<int>(g_grids.size())) {
+        hint = g_lang == 1 ? "Move to this grid" : "移到目标格子";
+    }
+    if (hint) {
+        const int pw = measure_text_px(hint, g_item_font) + wsc(20);
+        const int ph = wsc(26);
+        int px = g_item_drag_cur.x + wsc(14);
+        int py = gy + ch + wsc(6);
+        if (px + pw > g_width) px = g_width - pw - 2;
+        if (px < 0) px = 0;
+        if (py + ph > g_height) py = gy - ph - wsc(4);
+        fill_round_rect(g_bits, g_width, g_height, px, py, px + pw, py + ph, ph * 0.5, 28, 38, 56,
+                        225);
+        draw_text_clipped(g_bits, g_width, g_height, px + wsc(10), py + 2, hint, 245, 250, 255,
+                          240, pw - wsc(20), ph - 4, true, g_item_font);
+    }
+}
+
 void render() {
     if (!g_grid_hwnd || !g_mem_dc || !g_bits || g_width <= 0 || g_height <= 0) return;
 
@@ -1842,10 +2049,12 @@ void render() {
         fill_round_rect(g_bits, g_width, g_height, l, t, r, b, rad, g_theme.fill_r,
                         g_theme.fill_g, g_theme.fill_b, g_theme.fill_a);
 
-        /* Rounded border */
-        const double border_w = 2.0;
+        /* Rounded border (thicker while an item is dragged over this grid) */
+        const bool item_drop_target =
+            g_item_drag_active && g_item_drop_grid == static_cast<int>(gi);
+        const double border_w = item_drop_target ? 3.0 : 2.0;
         const int border_a =
-            (static_cast<int>(gi) == g_drag_idx)
+            (item_drop_target || static_cast<int>(gi) == g_drag_idx)
                 ? std::min(255, g_theme.border_a + 40 * g_opacity / 100)
                 : g_theme.border_a;
         stroke_round_rect(g_bits, g_width, g_height, l, t, r, b, rad, border_w, g_theme.border_r,
@@ -1886,7 +2095,60 @@ void render() {
                               g_theme.title_r, g_theme.title_g, g_theme.title_b,
                               g_theme.title_a, btn_w, g_title_h - 4, true, g_symbol_font);
 
-            {
+            if (g.list_view) {
+                /* List view: one row per item (small icon + name). */
+                const int count = static_cast<int>(g.items.size());
+                ListLayout lay = list_layout(l, t, r, b, count);
+                const int scroll = std::clamp(g.list_scroll, 0, lay.max_scroll);
+                for (int rel = 0; rel < lay.visible_rows; ++rel) {
+                    const int ii = scroll + rel;
+                    if (ii >= count) break;
+                    const int ry = lay.rows_top + rel * lay.row_h;
+                    const bool hovered =
+                        (g_hover_grid == static_cast<int>(gi) && g_hover_item == ii) ||
+                        (g_item_drag_active && g_item_drag_grid == static_cast<int>(gi) &&
+                         g_item_drag_item == ii);
+                    if (hovered) {
+                        fill_round_rect(g_bits, g_width, g_height, lay.l + 2, ry + 2,
+                                        lay.r - 2, ry + lay.row_h - 2, 8.0 * g_ui_scale,
+                                        g_theme.hover_r, g_theme.hover_g, g_theme.hover_b,
+                                        g_theme.hover_a);
+                    }
+                    const GridItem& item = g.items[static_cast<size_t>(ii)];
+                    const IconEntry* icon = get_icon(item.path, g_list_icon_px);
+                    if (icon && !icon->rgba.empty()) {
+                        draw_icon_rgba(g_bits, g_width, g_height, lay.l + g_item_gap + 2,
+                                       ry + (lay.row_h - g_list_icon_px) / 2, icon->rgba,
+                                       g_list_icon_px);
+                    }
+                    const int tx = lay.l + g_item_gap + 2 + g_list_icon_px + g_item_gap + 2;
+                    const int tw = lay.r - tx - g_item_gap - 4;
+                    draw_text_clipped(g_bits, g_width, g_height, tx, ry + 2, item.name.c_str(),
+                                      g_theme.text_r, g_theme.text_g, g_theme.text_b,
+                                      g_theme.text_a, tw, lay.row_h - 4, false, g_item_font);
+                }
+                /* Thin scrollbar when the rows overflow the grid height. */
+                if (lay.max_scroll > 0) {
+                    const int sb_w = std::max(2, static_cast<int>(3 * g_ui_scale + 0.5));
+                    const int sb_x = r - g_corner_pad - sb_w - 1;
+                    const int track_t = lay.rows_top + 2;
+                    const int track_b = lay.rows_bottom - 2;
+                    const int track_h = track_b - track_t;
+                    if (track_h > 10) {
+                        fill_round_rect(g_bits, g_width, g_height, sb_x, track_t, sb_x + sb_w,
+                                        track_b, sb_w * 0.5, g_theme.border_r, g_theme.border_g,
+                                        g_theme.border_b, 60);
+                        const int thumb_h =
+                            std::max(static_cast<int>(16 * g_ui_scale), track_h * lay.visible_rows /
+                                                                           std::max(1, count));
+                        const int thumb_y = track_t + (track_h - thumb_h) * scroll /
+                                                          std::max(1, lay.max_scroll);
+                        fill_round_rect(g_bits, g_width, g_height, sb_x, thumb_y, sb_x + sb_w,
+                                        thumb_y + thumb_h, sb_w * 0.5, g_theme.border_r,
+                                        g_theme.border_g, g_theme.border_b, 200);
+                    }
+                }
+            } else {
                 const int count = static_cast<int>(g.items.size());
                 for (int ii = 0; ii < count; ++ii) {
                     int cx = 0, cy = 0;
@@ -1899,7 +2161,8 @@ void render() {
                                         g_theme.hover_r, g_theme.hover_g, g_theme.hover_b,
                                         g_theme.hover_a);
                     }
-                    const IconEntry* icon = get_icon(g.items[static_cast<size_t>(ii)].path);
+                    const IconEntry* icon =
+                        get_icon(g.items[static_cast<size_t>(ii)].path, g_icon_px);
                     const int ix = cx + (g_item_cell_w - g_icon_px) / 2;
                     const int iy = cy + g_item_gap;
                     if (icon && !icon->rgba.empty()) {
@@ -1932,9 +2195,19 @@ void render() {
         }
     }
 
+    if (g_item_drag_active && g_item_drop_grid >= 0 &&
+        g_item_drop_grid < static_cast<int>(g_grids.size())) {
+        int dl, dt, dr, db;
+        display_rect(g_grids[static_cast<size_t>(g_item_drop_grid)], &dl, &dt, &dr, &db);
+        draw_drop_marker(g_item_drop_grid, dl, dt, dr, db);
+    }
+
     /* Floating desktop widgets run on top of the grids. */
     draw_hw_widget();
     draw_music_widget();
+
+    /* Dragged item card sits above widgets. */
+    draw_item_drag_ghost();
 
     /* Alignment guide lines while dragging a grid or note. */
     if (g_guide_v != INT_MIN && g_guide_v >= 0 && g_guide_v < g_width) {
@@ -2132,6 +2405,13 @@ void show_grid_menu(int index, int item, POINT cursor) {
     AppendMenuW(sort_menu, MF_STRING, 32, en ? L"By type" : L"按类型");
     AppendMenuW(sort_menu, MF_STRING, 33, en ? L"By modified time" : L"按修改时间");
 
+    const bool list_view =
+        index >= 0 && index < static_cast<int>(g_grids.size()) && g_grids[index].list_view;
+    HMENU view_menu = CreatePopupMenu();
+    AppendMenuW(view_menu, MF_STRING | (!list_view ? MF_CHECKED : 0), 41,
+                en ? L"Icon grid" : L"图标网格");
+    AppendMenuW(view_menu, MF_STRING | (list_view ? MF_CHECKED : 0), 42, en ? L"List" : L"列表");
+
     AppendMenuW(menu, MF_STRING, 1, en ? L"New grid" : L"新建格子");
     AppendMenuW(menu, MF_STRING, 5, en ? L"New note" : L"新建便签");
     AppendMenuW(menu, MF_STRING | (g_music.open ? MF_CHECKED : 0), 8,
@@ -2142,6 +2422,8 @@ void show_grid_menu(int index, int item, POINT cursor) {
                 en ? L"Appearance" : L"外观");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sort_menu),
                 en ? L"Align & sort" : L"对齐排序");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(view_menu),
+                en ? L"Display mode" : L"显示方式");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     if (item >= 0) AppendMenuW(menu, MF_STRING, 2, en ? L"Remove from grid" : L"从格子移除");
     AppendMenuW(menu, MF_STRING, 3, en ? L"Open settings" : L"打开设置");
@@ -2208,9 +2490,100 @@ void show_grid_menu(int index, int item, POINT cursor) {
         case 33:
             g_event_cb(14, index, 2, 0, 0, 0);
             break;
+        case 41:
+            g_event_cb(20, index, 0, 0, 0, 0);
+            break;
+        case 42:
+            g_event_cb(20, index, 1, 0, 0, 0);
+            break;
         default:
             break;
     }
+}
+
+/* Show the native Windows shell context menu for an item inside a grid so
+ * all operations (open, open with, cut/copy, create shortcut, delete,
+ * properties, ...) match Explorer and the desktop. A grid-specific
+ * "move back to desktop" entry is appended at the bottom. */
+bool show_item_shell_menu(int grid_index, int item_index, POINT cursor) {
+    if (grid_index < 0 || grid_index >= static_cast<int>(g_grids.size())) return false;
+    const GridRect& g = g_grids[static_cast<size_t>(grid_index)];
+    if (item_index < 0 || item_index >= static_cast<int>(g.items.size())) return false;
+    std::wstring path = utf8_to_wide(g.items[static_cast<size_t>(item_index)].path);
+    if (path.empty()) return false;
+
+    PIDLIST_ABSOLUTE pidl = nullptr;
+    HRESULT hr = SHParseDisplayName(path.c_str(), nullptr, &pidl, 0, nullptr);
+    if (FAILED(hr) || !pidl) return false;
+    IShellFolder* folder = nullptr;
+    PCUITEMID_CHILD child = nullptr;
+    hr = SHBindToParent(pidl, IID_IShellFolder, reinterpret_cast<void**>(&folder), &child);
+    if (FAILED(hr) || !folder) {
+        CoTaskMemFree(pidl);
+        return false;
+    }
+    IContextMenu* cm = nullptr;
+    hr = folder->GetUIObjectOf(g_grid_hwnd, 1, &child, IID_IContextMenu, nullptr,
+                               reinterpret_cast<void**>(&cm));
+    if (FAILED(hr) || !cm) {
+        folder->Release();
+        CoTaskMemFree(pidl);
+        return false;
+    }
+    IContextMenu2* cm2 = nullptr;
+    IContextMenu3* cm3 = nullptr;
+    cm->QueryInterface(IID_IContextMenu3, reinterpret_cast<void**>(&cm3));
+    if (!cm3) cm->QueryInterface(IID_IContextMenu2, reinterpret_cast<void**>(&cm2));
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) {
+        if (cm3) cm3->Release();
+        if (cm2) cm2->Release();
+        cm->Release();
+        folder->Release();
+        CoTaskMemFree(pidl);
+        return false;
+    }
+    const UINT kFirstId = 1;
+    const UINT kLastId = 0x7FFE;
+    const UINT_PTR kMoveBack = 0xE000;
+    cm->QueryContextMenu(menu, 0, kFirstId, kLastId, CMF_NORMAL | CMF_EXPLORE);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kMoveBack, g_lang == 1 ? L"Move back to desktop" : L"移回桌面");
+
+    g_shell_cm2 = cm2;
+    g_shell_cm3 = cm3;
+    SetForegroundWindow(g_grid_hwnd);
+    const UINT cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, cursor.x, cursor.y,
+                                      g_grid_hwnd, nullptr);
+    PostMessageW(g_grid_hwnd, WM_NULL, 0, 0);
+    g_shell_cm2 = nullptr;
+    g_shell_cm3 = nullptr;
+    DestroyMenu(menu);
+
+    if (cmd == kMoveBack) {
+        if (g_event_cb) g_event_cb(10, grid_index, item_index, 0, 0, 0);
+    } else if (cmd >= kFirstId && cmd <= kLastId) {
+        CMINVOKECOMMANDINFOEX info = {};
+        info.cbSize = sizeof(info);
+        info.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
+        info.hwnd = g_grid_hwnd;
+        info.lpVerb = MAKEINTRESOURCEA(cmd - kFirstId);
+        info.lpVerbW = MAKEINTRESOURCEW(cmd - kFirstId);
+        info.nShow = SW_SHOWNORMAL;
+        info.ptInvoke = cursor;
+        cm->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&info));
+        /* Shell verbs (delete / rename / cut ...) may have changed the grid
+         * storage folder; ask Rust to resync this grid's item list. */
+        if (g_event_cb) g_event_cb(21, grid_index, 0, 0, 0, 0);
+    }
+
+    if (cm3) cm3->Release();
+    if (cm2) cm2->Release();
+    cm->Release();
+    folder->Release();
+    CoTaskMemFree(pidl);
+    return true;
 }
 
 void ensure_dock_timer() {
@@ -2244,7 +2617,7 @@ void dock_tick() {
         GridRect& g = g_grids[i];
         if (g.dock == 0) continue;
         any_dock = true;
-        if (static_cast<int>(i) == g_drag_idx) {
+        if (static_cast<int>(i) == g_drag_idx || static_cast<int>(i) == g_item_drag_grid) {
             g.leave_tick = 0;
             g.slide_target = 0.0;
             continue;
@@ -2393,6 +2766,10 @@ void handle_display_change() {
     g_width = w;
     g_height = h;
     g_drag_idx = -1;
+    g_item_drag_grid = -1;
+    g_item_drag_item = -1;
+    g_item_drag_active = false;
+    g_item_drop_grid = -1;
     g_widget_drag = 0;
     g_widget_resize = 0;
     g_widget_drag_moved = false;
@@ -2425,12 +2802,62 @@ void handle_display_change() {
     }
 }
 
+/* Wheel over an overflowed list grid scrolls it. Installed as a low-level
+ * hook because the overlay is never the foreground window and therefore does
+ * not receive WM_MOUSEWHEEL. Returns true when the wheel was consumed. */
+bool handle_list_wheel(const MSLLHOOKSTRUCT* ms, int delta) {
+    if (!ms || delta == 0) return false;
+    const int cx = ms->pt.x - g_origin_x;
+    const int cy = ms->pt.y - g_origin_y;
+    const int gi = grid_index_at(cx, cy);
+    if (gi < 0 || gi >= static_cast<int>(g_grids.size())) return false;
+    GridRect& g = g_grids[static_cast<size_t>(gi)];
+    if (!g.list_view || g.collapsed || g.slide > 0.05) return false;
+    int l, t, r, b;
+    display_rect(g, &l, &t, &r, &b);
+    ListLayout lay = list_layout(l, t, r, b, static_cast<int>(g.items.size()));
+    if (lay.max_scroll <= 0) return false;
+    const int rows = std::max(1, std::abs(delta) / WHEEL_DELTA);
+    const int dir = delta > 0 ? -1 : 1;
+    const int next = std::clamp(g.list_scroll + dir * rows, 0, lay.max_scroll);
+    if (next != g.list_scroll) {
+        g.list_scroll = next;
+        render();
+    }
+    return true;
+}
+
+LRESULT CALLBACK wheel_hook_proc(int code, WPARAM wparam, LPARAM lparam) {
+    if (code == HC_ACTION && wparam == WM_MOUSEWHEEL && g_grid_hwnd &&
+        IsWindowVisible(g_grid_hwnd)) {
+        const MSLLHOOKSTRUCT* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lparam);
+        if (ms) {
+            const int delta = static_cast<short>(HIWORD(ms->mouseData));
+            if (handle_list_wheel(ms, delta)) return 1;
+        }
+    }
+    return CallNextHookEx(g_wheel_hook, code, wparam, lparam);
+}
+
 LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (msg == WM_YD_RENAME_DONE) {
         finish_inline_rename(wparam != 0);
         return 0;
     }
     switch (msg) {
+        case WM_INITMENUPOPUP:
+        case WM_DRAWITEM:
+        case WM_MEASUREITEM:
+            /* Let shell extensions (IContextMenu2/3) customize their menu. */
+            if (g_shell_cm3) {
+                LRESULT res = 0;
+                if (SUCCEEDED(g_shell_cm3->HandleMenuMsg2(msg, wparam, lparam, &res))) {
+                    return res;
+                }
+            } else if (g_shell_cm2) {
+                if (SUCCEEDED(g_shell_cm2->HandleMenuMsg(msg, wparam, lparam))) return TRUE;
+            }
+            break;
         case WM_ERASEBKGND:
             return 1;
         case WM_MOUSEACTIVATE:
@@ -2461,6 +2888,10 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
         }
         case WM_SETCURSOR: {
             if (LOWORD(lparam) == HTCLIENT) {
+                if (g_item_drag_active) {
+                    SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32646))); /* IDC_SIZEALL */
+                    return TRUE;
+                }
                 if (g_widget_resize != 0) {
                     const bool left = (g_widget_resize_flags & 1) != 0;
                     const bool right = (g_widget_resize_flags & 2) != 0;
@@ -2690,10 +3121,31 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                 }
                 g_drag_start_rect = g_grids[static_cast<size_t>(idx)];
                 SetCapture(hwnd);
+            } else if (zone == ZONE_INTERIOR && idx >= 0) {
+                /* Drag an item: reorder inside the grid, move to another grid,
+                 * or drop outside every grid to move it back to the desktop. */
+                const int item = item_at(idx, pt.x, pt.y);
+                if (item >= 0) {
+                    g_item_drag_grid = idx;
+                    g_item_drag_item = item;
+                    g_item_drag_start = pt;
+                    g_item_drag_cur = pt;
+                    g_item_drag_active = false;
+                    g_item_drop_grid = idx;
+                    g_item_drop_index = item;
+                    SetCapture(hwnd);
+                }
             }
             return 0;
         }
         case WM_LBUTTONDBLCLK: {
+            if (g_item_drag_grid >= 0) {
+                if (GetCapture() == hwnd) ReleaseCapture();
+                g_item_drag_grid = -1;
+                g_item_drag_item = -1;
+                g_item_drag_active = false;
+                g_item_drop_grid = -1;
+            }
             POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
             if (widget_hit(pt.x, pt.y) != WH_NONE) return 0;
             int idx = -1, flags = 0;
@@ -2718,6 +3170,31 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             return 0;
         }
         case WM_MOUSEMOVE: {
+            if (g_item_drag_grid >= 0) {
+                POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+                g_item_drag_cur = pt;
+                if (!g_item_drag_active) {
+                    const int dx = pt.x - g_item_drag_start.x;
+                    const int dy = pt.y - g_item_drag_start.y;
+                    if (std::abs(dx) < g_move_slop && std::abs(dy) < g_move_slop) return 0;
+                    g_item_drag_active = true;
+                }
+                int target = -1;
+                for (int ti = static_cast<int>(g_grids.size()) - 1; ti >= 0; --ti) {
+                    const GridRect& tg = g_grids[static_cast<size_t>(ti)];
+                    if (tg.collapsed || tg.slide > 0.05) continue;
+                    int tl, tt, tr, tb;
+                    display_rect(tg, &tl, &tt, &tr, &tb);
+                    if (pt.x >= tl && pt.x < tr && pt.y >= tt && pt.y < tb) {
+                        target = ti;
+                        break;
+                    }
+                }
+                g_item_drop_grid = target;
+                if (target >= 0) g_item_drop_index = item_drop_index(target, pt.x, pt.y);
+                render();
+                return 0;
+            }
             if (g_widget_resize != 0) {
                 POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
                 const int dx = static_cast<int>(pt.x - g_widget_resize_start.x);
@@ -3043,6 +3520,36 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             return 0;
         }
         case WM_LBUTTONUP: {
+            if (g_item_drag_grid >= 0) {
+                if (GetCapture() == hwnd) ReleaseCapture();
+                const int src_grid = g_item_drag_grid;
+                const int src_item = g_item_drag_item;
+                const bool active = g_item_drag_active;
+                const int dst_grid = g_item_drop_grid;
+                const int dst_index = g_item_drop_index;
+                g_item_drag_grid = -1;
+                g_item_drag_item = -1;
+                g_item_drag_active = false;
+                g_item_drop_grid = -1;
+                g_item_drop_index = 0;
+                render();
+                if (!active || !g_event_cb) return 0;
+                if (src_grid < 0 || src_grid >= static_cast<int>(g_grids.size())) return 0;
+                if (src_item < 0 || src_item >= static_cast<int>(g_grids[src_grid].items.size()))
+                    return 0;
+                if (dst_grid < 0) {
+                    /* Dropped outside every grid: move the file back to desktop. */
+                    g_event_cb(10, src_grid, src_item, 0, 0, 0);
+                } else {
+                    /* Same slot = no change. */
+                    if (dst_grid == src_grid &&
+                        (dst_index == src_item || dst_index == src_item + 1)) {
+                        return 0;
+                    }
+                    g_event_cb(19, src_grid, src_item, dst_grid, dst_index, 0);
+                }
+                return 0;
+            }
             if (g_widget_resize != 0) {
                 const int which = g_widget_resize;
                 g_widget_resize = 0;
@@ -3143,6 +3650,7 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                 int item = item_at(idx, pt.x, pt.y);
                 POINT cursor;
                 GetCursorPos(&cursor);
+                if (item >= 0 && show_item_shell_menu(idx, item, cursor)) return 0;
                 show_grid_menu(idx, item, cursor);
             }
             return 0;
@@ -3234,6 +3742,10 @@ extern "C" {
 int yd_grid_window_create(void) {
     if (g_grid_hwnd) return 1;
 
+    /* Shell context menus need COM (STA) on this UI thread. */
+    HRESULT com_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (SUCCEEDED(com_hr)) g_com_inited = true;
+
     g_instance = GetModuleHandleW(nullptr);
     WNDCLASSW wc = {};
     wc.style = CS_DBLCLKS;
@@ -3277,6 +3789,8 @@ int yd_grid_window_create(void) {
         g_item_gap = sc(4);
         g_label_h = sc(17);
         g_corner_pad = sc(6);
+        g_list_row_h = sc(34);
+        g_list_icon_px = sc(22);
         g_title_btn_w = sc(26);
         g_collapsed_w = sc(128);
         g_music_w = sc(300);
@@ -3317,6 +3831,7 @@ int yd_grid_window_create(void) {
                                   y, w, h, nullptr, nullptr, g_instance, nullptr);
     if (!g_grid_hwnd) return 0;
     DragAcceptFiles(g_grid_hwnd, TRUE);
+    g_wheel_hook = SetWindowsHookExW(WH_MOUSE_LL, wheel_hook_proc, g_instance, 0);
 
     /* Stay at the desktop layer: owned by Progman, pushed to bottom of the
      * top-level z-order so normal app windows cover the overlay. */
@@ -3337,6 +3852,14 @@ void yd_grid_window_destroy(void) {
         g_rename_edit = nullptr;
         g_editing_index = -1;
     }
+    if (g_wheel_hook) {
+        UnhookWindowsHookEx(g_wheel_hook);
+        g_wheel_hook = nullptr;
+    }
+    g_item_drag_grid = -1;
+    g_item_drag_item = -1;
+    g_item_drag_active = false;
+    g_item_drop_grid = -1;
     if (g_grid_hwnd) {
         DestroyWindow(g_grid_hwnd);
         g_grid_hwnd = nullptr;
@@ -3364,6 +3887,12 @@ void yd_grid_window_destroy(void) {
     g_music.open = false;
     g_hw.open = false;
     g_widget_drag = 0;
+    g_shell_cm2 = nullptr;
+    g_shell_cm3 = nullptr;
+    if (g_com_inited) {
+        CoUninitialize();
+        g_com_inited = false;
+    }
 }
 
 int yd_grid_window_set_rects(const YD_GRID_RECT* rects, int count) {
@@ -3382,6 +3911,7 @@ int yd_grid_window_set_rects(const YD_GRID_RECT* rects, int count) {
             g.right = rects[i].right - g_origin_x;
             g.bottom = rects[i].bottom - g_origin_y;
             g.collapsed = rects[i].collapsed != 0;
+            g.list_view = rects[i].view == 1;
             std::strncpy(g.title, rects[i].title, sizeof(g.title) - 1);
 
             /* Carry over docking state for the same grid title as long as the
@@ -3400,6 +3930,9 @@ int yd_grid_window_set_rects(const YD_GRID_RECT* rects, int count) {
                 g.slide_target = prev->slide_target;
                 g.leave_tick = prev->leave_tick;
                 restored = true;
+            }
+            if (prev && prev->list_view == g.list_view) {
+                g.list_scroll = prev->list_scroll;
             }
             if (g.collapsed) {
                 g.slide = 0.0;
@@ -3436,6 +3969,13 @@ int yd_grid_window_set_items(const YD_GRID_ITEM_REF* items, int count) {
             if (it.path.empty()) continue;
             g_grids[static_cast<size_t>(gi)].items.push_back(std::move(it));
         }
+    }
+    for (auto& g : g_grids) {
+        if (!g.list_view) continue;
+        int l, t, r, b;
+        display_rect(g, &l, &t, &r, &b);
+        ListLayout lay = list_layout(l, t, r, b, static_cast<int>(g.items.size()));
+        g.list_scroll = std::clamp(g.list_scroll, 0, lay.max_scroll);
     }
     g_hover_grid = -1;
     g_hover_item = -1;

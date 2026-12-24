@@ -28,6 +28,7 @@ typedef struct {
     int right;
     int bottom;
     int collapsed;
+    int view; /* 0 = icon grid, 1 = list */
     char title[128];
 } YD_GRID_RECT;
 
@@ -85,6 +86,11 @@ YD_API int yd_grid_window_set_music_dir(const char* path);
  *   16  set opacity from grid menu (index = 0..100 percent)
  *   17  delete grid `index`
  *   18  display configuration changed (monitor added/removed/resized)
+ *   19  item dragged: index = source grid, left = source item index,
+ *       top = target grid (or -1 = desktop / move out), right = insertion index
+ *   20  set grid view: index = grid, left = 0 icon grid / 1 list
+ *   21  resync items after a shell context-menu action (index = grid):
+ *       Rust prunes missing files and picks up files added in the grid folder
  */
 typedef void (*YD_GRID_CALLBACK)(int event, int index, int left, int top, int right, int bottom);
 

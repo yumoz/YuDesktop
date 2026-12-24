@@ -6,7 +6,9 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use yudesktop_core::grid::{truncate_utf8, GridConfig, GridError, GridItem, ItemSortMode};
+use yudesktop_core::grid::{
+    truncate_utf8, GridConfig, GridError, GridItem, GridView, ItemSortMode,
+};
 use yudesktop_core::theme::{self, GridTheme};
 
 pub const LANG_ZH: i32 = 0;
@@ -25,6 +27,16 @@ pub struct AddOutcome {
 pub struct RemovedItem {
     pub name: String,
     pub grid_title: String,
+}
+
+/// 拖动项目的结果：格子内调整顺序，或移动到另一个格子。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveItemOutcome {
+    pub name: String,
+    pub from_title: String,
+    pub to_title: String,
+    /// true 表示同一格子内调整顺序
+    pub reordered: bool,
 }
 
 /// 格子管理器：持有配置与持久化路径。
@@ -331,6 +343,174 @@ impl GridStore {
             .ok_or_else(|| self.pick("格子不存在", "Grid not found"))?;
         self.save()?;
         Ok(Some((count, title)))
+    }
+
+    /// 设置可见格子的展示方式（0 = 图标网格，1 = 列表），返回（标题, 新方式代码）。
+    pub fn set_view_visible(
+        &mut self,
+        visible_index: usize,
+        view_code: i32,
+    ) -> Result<Option<(String, i32)>, String> {
+        let id = match self.config.visible_grids().get(visible_index) {
+            Some(g) => g.id.clone(),
+            None => return Ok(None),
+        };
+        let title = self
+            .config
+            .grid_by_id(&id)
+            .map(|g| g.title.clone())
+            .unwrap_or_default();
+        let view = self
+            .config
+            .set_grid_view(&id, GridView::from_code(view_code))
+            .map_err(|e| self.error_text(e))?;
+        self.save()?;
+        Ok(Some((title, view.code())))
+    }
+
+    /// 拖动可见格子里的项目：
+    /// - `dst_visible == src_visible`：在同一格子内调整顺序；
+    /// - 不同格子：把文件移动进目标格子仓库目录并插入到 `insert_before` 位置；
+    /// - `dst_visible < 0`：不在此处处理（调用方按“移出到桌面”处理）。
+    pub fn move_item_visible(
+        &mut self,
+        src_visible: usize,
+        src_item: usize,
+        dst_visible: i32,
+        insert_before: i32,
+    ) -> Result<Option<MoveItemOutcome>, String> {
+        let src_id = match self.config.visible_grids().get(src_visible) {
+            Some(g) => g.id.clone(),
+            None => return Ok(None),
+        };
+        if dst_visible < 0 {
+            return Ok(None);
+        }
+        let dst_id = match self.config.visible_grids().get(dst_visible as usize) {
+            Some(g) => g.id.clone(),
+            None => return Ok(None),
+        };
+        let (src_title, dst_title) = match (
+            self.config.grid_by_id(&src_id),
+            self.config.grid_by_id(&dst_id),
+        ) {
+            (Some(s), Some(d)) => (s.title.clone(), d.title.clone()),
+            _ => return Ok(None),
+        };
+        let item = match self
+            .config
+            .grid_by_id(&src_id)
+            .and_then(|g| g.items.get(src_item))
+            .cloned()
+        {
+            Some(it) => it,
+            None => return Ok(None),
+        };
+        let insert = insert_before.max(0) as usize;
+
+        if src_id == dst_id {
+            let Some(moved) = self.config.reorder_item(&src_id, src_item, insert) else {
+                return Ok(None);
+            };
+            self.save()?;
+            return Ok(Some(MoveItemOutcome {
+                name: moved.name,
+                from_title: src_title,
+                to_title: dst_title,
+                reordered: true,
+            }));
+        }
+
+        let dst_storage = self.storage_dir(&dst_id);
+        let src_path = Path::new(&item.path);
+        let dest = if path_is_within(src_path, &dst_storage) {
+            src_path.to_path_buf()
+        } else if src_path.exists() {
+            std::fs::create_dir_all(&dst_storage).map_err(|e| {
+                format!(
+                    "{}: {e}",
+                    self.pick("创建格子目录失败", "Failed to create grid folder")
+                )
+            })?;
+            let Some(file_name) = src_path.file_name() else {
+                return Err(self.pick("无效路径", "Invalid path"));
+            };
+            let dest = unique_dest(&dst_storage, file_name);
+            move_path(src_path, &dest).map_err(|e| {
+                format!("{}: {e}", self.pick("移动文件失败", "Failed to move file"))
+            })?;
+            dest
+        } else {
+            return Err(self.pick("文件不存在", "File does not exist"));
+        };
+
+        let new_item = GridItem::from_path(&dest.to_string_lossy());
+        let moved_name = new_item.name.clone();
+        if let Some(g) = self.config.grid_by_id_mut(&src_id) {
+            if src_item < g.items.len() {
+                g.items.remove(src_item);
+            }
+        }
+        if let Some(g) = self.config.grid_by_id_mut(&dst_id) {
+            let ins = insert.min(g.items.len());
+            g.items.insert(ins, new_item);
+        }
+        self.save()?;
+        Ok(Some(MoveItemOutcome {
+            name: moved_name,
+            from_title: src_title,
+            to_title: dst_title,
+            reordered: false,
+        }))
+    }
+
+    /// 系统右键菜单操作后同步可见格子的项目列表：
+    /// 移除磁盘上已不存在的项目，并把格子仓库目录中新增的文件补到末尾。
+    /// 返回项目列表是否发生变化。
+    pub fn resync_visible_items(&mut self, visible_index: usize) -> Result<bool, String> {
+        let id = match self.config.visible_grids().get(visible_index) {
+            Some(g) => g.id.clone(),
+            None => return Ok(false),
+        };
+        let storage = self.storage_dir(&id);
+        let grid = match self.config.grid_by_id_mut(&id) {
+            Some(g) => g,
+            None => return Ok(false),
+        };
+        let before = grid.items.clone();
+        grid.items.retain(|it| Path::new(&it.path).exists());
+        if storage.is_dir() {
+            let mut extra: Vec<GridItem> = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&storage) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    let pstr = p.to_string_lossy().into_owned();
+                    if grid
+                        .items
+                        .iter()
+                        .any(|it| it.path.eq_ignore_ascii_case(&pstr))
+                    {
+                        continue;
+                    }
+                    if extra.iter().any(|it| it.path.eq_ignore_ascii_case(&pstr)) {
+                        continue;
+                    }
+                    extra.push(GridItem::from_path(&pstr));
+                }
+            }
+            extra.sort_by(|a, b| {
+                a.name
+                    .to_lowercase()
+                    .cmp(&b.name.to_lowercase())
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            grid.items.extend(extra);
+        }
+        let changed = grid.items != before;
+        if changed {
+            self.save()?;
+        }
+        Ok(changed)
     }
 
     /// 设置主题（按 THEMES 索引）。
@@ -748,6 +928,101 @@ mod tests {
         assert_eq!(s.config.notes[0].text, "todo");
         assert!(s.delete_note(&note).unwrap());
         assert!(!s.delete_note(&note).unwrap());
+    }
+
+    #[test]
+    fn reorder_and_move_items_between_grids() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = store_in(dir.path());
+        let dst_idx = s.create_grid(Some("目标")).unwrap();
+        for n in ["a.txt", "b.txt", "c.txt"] {
+            let p = dir.path().join(n);
+            std::fs::write(&p, "x").unwrap();
+            s.add_item(0, &p.to_string_lossy()).unwrap();
+        }
+
+        // 同一格子内拖动排序：a 移到 b 之后（gap 2）
+        let out = s.move_item_visible(0, 0, 0, 2).unwrap().unwrap();
+        assert!(out.reordered);
+        assert_eq!(out.name, "a.txt");
+        let names = |st: &GridStore, idx: usize| -> Vec<String> {
+            st.config.visible_grids()[idx]
+                .items
+                .iter()
+                .map(|i| i.name.clone())
+                .collect()
+        };
+        assert_eq!(names(&s, 0), vec!["b.txt", "a.txt", "c.txt"]);
+
+        // 拖动到另一个格子：文件移动到目标格子仓库目录
+        let out = s
+            .move_item_visible(0, 0, dst_idx as i32, 0)
+            .unwrap()
+            .unwrap();
+        assert!(!out.reordered);
+        assert_eq!(out.name, "b.txt");
+        assert_eq!(out.from_title, "常用应用");
+        assert_eq!(out.to_title, "目标");
+        assert_eq!(names(&s, 0), vec!["a.txt", "c.txt"]);
+        assert_eq!(names(&s, dst_idx), vec!["b.txt"]);
+        let dst_id = s.config.visible_grids()[dst_idx].id.clone();
+        assert!(s.storage_dir(&dst_id).join("b.txt").exists());
+        assert!(!s.storage_dir("grid-1").join("b.txt").exists());
+
+        // 目标格子内插入到中间（放到末尾）
+        let out = s
+            .move_item_visible(0, 0, dst_idx as i32, 9)
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.name, "a.txt");
+        assert_eq!(names(&s, dst_idx), vec!["b.txt", "a.txt"]);
+
+        // 无效索引 / 桌面拖出不在这里处理
+        assert!(s.move_item_visible(0, 0, -1, 0).unwrap().is_none());
+        assert!(s.move_item_visible(9, 0, 0, 0).unwrap().is_none());
+        assert!(s.move_item_visible(0, 9, 0, 0).unwrap().is_none());
+
+        // 展示方式切换持久化
+        let (title, code) = s.set_view_visible(0, 1).unwrap().unwrap();
+        assert_eq!(title, "常用应用");
+        assert_eq!(code, 1);
+        let reloaded = GridConfig::load(&s.config_path).unwrap();
+        assert_eq!(reloaded.grids[0].view, GridView::List);
+        assert!(s.set_view_visible(9, 0).unwrap().is_none());
+    }
+
+    #[test]
+    fn resync_visible_items_prunes_missing_and_adds_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = store_in(dir.path());
+        for n in ["a.txt", "b.txt", "c.txt"] {
+            let p = dir.path().join(n);
+            std::fs::write(&p, "x").unwrap();
+            s.add_item(0, &p.to_string_lossy()).unwrap();
+        }
+        let storage = s.storage_dir("grid-1");
+        std::fs::remove_file(storage.join("b.txt")).unwrap();
+        std::fs::write(storage.join("new.txt"), "x").unwrap();
+
+        assert!(s.resync_visible_items(0).unwrap());
+        let names: Vec<String> = s.config.grids[0]
+            .items
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        assert_eq!(names, vec!["a.txt", "c.txt", "new.txt"]);
+        assert!(!s.resync_visible_items(0).unwrap());
+        assert!(!s.resync_visible_items(9).unwrap());
+
+        // 文件被改名为新名字：旧项目被移除，新文件被补入
+        std::fs::rename(storage.join("a.txt"), storage.join("renamed.txt")).unwrap();
+        assert!(s.resync_visible_items(0).unwrap());
+        let names: Vec<String> = s.config.grids[0]
+            .items
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        assert_eq!(names, vec!["c.txt", "new.txt", "renamed.txt"]);
     }
 
     #[test]

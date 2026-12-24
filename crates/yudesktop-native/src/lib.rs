@@ -91,6 +91,8 @@ pub struct YdGridRect {
     pub right: c_int,
     pub bottom: c_int,
     pub collapsed: c_int,
+    /// 展示方式：0 = 图标网格，1 = 列表
+    pub view: c_int,
     pub title: [c_char; 128],
 }
 
@@ -102,6 +104,7 @@ impl Default for YdGridRect {
             right: 0,
             bottom: 0,
             collapsed: 0,
+            view: 0,
             title: [0; 128],
         }
     }
@@ -274,7 +277,9 @@ pub struct GridEvent {
     pub kind: i32,
     /// 可见格子索引（kind=1/2/10 时有效）
     pub index: i32,
-    /// 矩形变更时为新矩形坐标；kind=10 时为项目索引
+    /// 矩形变更时为新矩形坐标；kind=10 时为项目索引；
+    /// kind=19 时 left=源项目索引、top=目标格子索引、right=插入位置；
+    /// kind=20 时 left=展示方式（0 图标 / 1 列表）
     pub left: i32,
     pub top: i32,
     pub right: i32,
@@ -293,6 +298,12 @@ pub const GRID_EVENT_SET_THEME: i32 = 15;
 pub const GRID_EVENT_SET_OPACITY: i32 = 16;
 pub const GRID_EVENT_DELETE_GRID: i32 = 17;
 pub const GRID_EVENT_DISPLAY_CHANGED: i32 = 18;
+/// 拖动项目：index=源格子，left=源项目索引，top=目标格子，right=目标插入位置
+pub const GRID_EVENT_MOVE_ITEM: i32 = 19;
+/// 切换展示方式：index=格子，left=0 图标 / 1 列表
+pub const GRID_EVENT_SET_VIEW: i32 = 20;
+/// 系统右键菜单操作后重新同步格子项目（删除/重命名/剪切等）：index=格子
+pub const GRID_EVENT_RESYNC_ITEMS: i32 = 21;
 
 static GRID_CALLBACK: std::sync::atomic::AtomicPtr<()> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());

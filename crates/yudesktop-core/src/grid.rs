@@ -35,6 +35,34 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     s[..end].trim_end().to_string()
 }
 
+/// 格子内项目的展示方式：图标网格或列表。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum GridView {
+    /// 图标网格（默认）
+    #[default]
+    Icon,
+    /// 纵向列表（图标 + 名称）
+    List,
+}
+
+impl GridView {
+    pub fn from_code(code: i32) -> Self {
+        if code == 1 {
+            Self::List
+        } else {
+            Self::Icon
+        }
+    }
+
+    pub fn code(self) -> i32 {
+        match self {
+            Self::Icon => 0,
+            Self::List => 1,
+        }
+    }
+}
+
 /// 格子内项目的排序方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemSortMode {
@@ -109,6 +137,9 @@ pub struct Grid {
     /// 格子内项目
     #[serde(default)]
     pub items: Vec<GridItem>,
+    /// 展示方式：图标网格 / 列表
+    #[serde(default)]
+    pub view: GridView,
 }
 
 impl Grid {
@@ -127,6 +158,7 @@ impl Grid {
             visible: true,
             collapsed: false,
             items: Vec::new(),
+            view: GridView::Icon,
         }
     }
 
@@ -349,6 +381,34 @@ impl GridConfig {
         let grid = self.grid_by_id_mut(id).ok_or(GridError::NotFound)?;
         grid.visible = visible;
         Ok(grid.visible)
+    }
+
+    /// 设置格子展示方式，返回新展示方式。
+    pub fn set_grid_view(&mut self, id: &str, view: GridView) -> Result<GridView, GridError> {
+        let grid = self.grid_by_id_mut(id).ok_or(GridError::NotFound)?;
+        grid.view = view;
+        Ok(grid.view)
+    }
+
+    /// 将格子里的项目按新位置重排。
+    pub fn reorder_item(
+        &mut self,
+        grid_id: &str,
+        from: usize,
+        insert_before: usize,
+    ) -> Option<GridItem> {
+        let grid = self.grid_by_id_mut(grid_id)?;
+        if from >= grid.items.len() {
+            return None;
+        }
+        let item = grid.items.remove(from);
+        let mut ins = insert_before.min(grid.items.len() + 1);
+        if ins > from {
+            ins -= 1;
+        }
+        ins = ins.min(grid.items.len());
+        grid.items.insert(ins, item.clone());
+        Some(item)
     }
 
     /// 设置格子折叠状态，返回新状态。
@@ -676,6 +736,49 @@ mod tests {
         assert!(cfg.remove_item("grid-1", &shortcut_s));
         assert!(!cfg.remove_item("grid-1", &shortcut_s));
         assert_eq!(cfg.grid_by_id("grid-1").unwrap().items.len(), 2);
+    }
+
+    #[test]
+    fn grid_view_and_item_reorder() {
+        let mut cfg = GridConfig::default_grids(0, 0, 1920, 1080);
+        assert_eq!(cfg.grids[0].view, GridView::Icon);
+        assert_eq!(
+            cfg.set_grid_view("grid-1", GridView::List),
+            Ok(GridView::List)
+        );
+        assert_eq!(
+            cfg.set_grid_view("missing", GridView::List),
+            Err(GridError::NotFound)
+        );
+        assert_eq!(GridView::from_code(1), GridView::List);
+        assert_eq!(GridView::from_code(0), GridView::Icon);
+        assert_eq!(GridView::List.code(), 1);
+
+        let mk = |n: &str| GridItem {
+            name: n.to_string(),
+            path: format!("C:\\demo\\{n}"),
+        };
+        cfg.grids[0].items = vec![mk("a"), mk("b"), mk("c")];
+        // gap 2 (between b and c): a moves right after b
+        assert!(cfg.reorder_item("grid-1", 0, 2).is_some());
+        let names = |c: &GridConfig| -> Vec<String> {
+            c.grids[0].items.iter().map(|i| i.name.clone()).collect()
+        };
+        assert_eq!(names(&cfg), vec!["b", "a", "c"]);
+        // move last to front
+        assert!(cfg.reorder_item("grid-1", 2, 0).is_some());
+        assert_eq!(names(&cfg), vec!["c", "b", "a"]);
+        // same gap = no change
+        assert!(cfg.reorder_item("grid-1", 1, 1).is_some());
+        assert_eq!(names(&cfg), vec!["c", "b", "a"]);
+        assert!(cfg.reorder_item("grid-1", 9, 0).is_none());
+
+        // old json without `view` loads as icon grid
+        let json = r#"{"id":"g","title":"t","left":0,"top":0,"right":10,"bottom":10}"#;
+        let g: Grid = serde_json::from_str(json).unwrap();
+        assert_eq!(g.view, GridView::Icon);
+        let saved = serde_json::to_string(&cfg.grids[0]).unwrap();
+        assert!(saved.contains("\"view\":\"list\""));
     }
 
     #[test]

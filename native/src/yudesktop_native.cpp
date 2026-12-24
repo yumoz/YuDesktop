@@ -156,7 +156,9 @@ int yd_autostart_set(int enable) {
             RegCloseKey(key);
             return 0;
         }
-        std::wstring cmd = L"\"" + exe + L"\"";
+        /* --autostart tells the app this launch comes from the Run key, so it
+         * starts hidden in the system tray instead of popping the settings. */
+        std::wstring cmd = L"\"" + exe + L"\" --autostart";
         r = RegSetValueExW(key, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
                            static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
     } else {
