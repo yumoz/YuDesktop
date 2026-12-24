@@ -84,8 +84,8 @@ int g_dock_delay_ms = 450;
 int g_title_btn_w = 26;
 
 /* Widget sizes at 96 DPI; scaled once at window creation (physical pixels). */
-int g_music_w = 300;
-int g_music_h = 118;
+int g_music_w = 330;
+int g_music_h = 160;
 int g_hw_w = 272;
 int g_hw_h = 196;
 
@@ -193,11 +193,12 @@ struct MusicState {
     bool mci_open = false;
     bool playing = false;
     bool paused = false;
-    bool loop_one = false;
+    int play_mode = 0; /* 0 repeat all, 1 repeat one, 2 shuffle */
+    int visual = 0;    /* 0 bars, 1 wave, 2 ripple, 3 off */
     unsigned long long length_ms = 0;
     unsigned long long pos_ms = 0;
     double anim = 0.0;
-    int hover = -1; /* 2 play, 3 next, 4 loop, 5 close */
+    int hover = -1; /* 2 play, 3 next, 4 mode, 5 menu, 6 prev, 7 visual */
     /* Edge docking state (same behavior as grids). */
     int dock = 0; /* 0 none, 1 left, 2 right, 3 top, 4 bottom */
     double slide = 0.0;
@@ -369,13 +370,172 @@ void stroke_round_rect(BYTE* bits, int w, int h, int l, int t, int r, int b, dou
             const double d = round_rect_sdf(x + 0.5, y + 0.5, l, t, r, b, rad);
             const double outer = std::clamp(0.5 - d, 0.0, 1.0);
             if (outer <= 0.0) continue;
-            const double inner = std::clamp(0.5 + d + thickness, 0.0, 1.0);
-            const double cov = outer * (1.0 - inner);
+            const double inner = std::clamp(0.5 - d - thickness, 0.0, 1.0);
+            const double cov = std::clamp(outer - inner, 0.0, 1.0);
             if (cov <= 0.0) continue;
             const int a8 = static_cast<int>(ca * cov + 0.5);
             blend_px_alpha(bits, w, h, x, y, cr, cg, cb, a8);
         }
     }
+}
+
+/* Anti-aliased vector primitives used for music player icons and visualizers. */
+void fill_circle(int cx, int cy, double rad, int cr, int cg, int cb, int ca) {
+    if (rad <= 0 || ca <= 0) return;
+    const int x0 = std::max(0, static_cast<int>(std::floor(cx - rad - 1)));
+    const int x1 = std::min(g_width, static_cast<int>(std::ceil(cx + rad + 1)));
+    const int y0 = std::max(0, static_cast<int>(std::floor(cy - rad - 1)));
+    const int y1 = std::min(g_height, static_cast<int>(std::ceil(cy + rad + 1)));
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            const double dx = x + 0.5 - cx;
+            const double dy = y + 0.5 - cy;
+            const double d = std::sqrt(dx * dx + dy * dy);
+            const double cov = std::clamp(0.5 + rad - d, 0.0, 1.0);
+            if (cov <= 0.0) continue;
+            blend_px_alpha(g_bits, g_width, g_height, x, y, cr, cg, cb,
+                           static_cast<int>(ca * cov + 0.5));
+        }
+    }
+}
+
+void fill_circle_vgrad(int cx, int cy, double rad, int tr, int tg, int tb, int ta, int br,
+                       int bg, int bb, int ba) {
+    if (rad <= 0) return;
+    const int x0 = std::max(0, static_cast<int>(std::floor(cx - rad - 1)));
+    const int x1 = std::min(g_width, static_cast<int>(std::ceil(cx + rad + 1)));
+    const int y0 = std::max(0, static_cast<int>(std::floor(cy - rad - 1)));
+    const int y1 = std::min(g_height, static_cast<int>(std::ceil(cy + rad + 1)));
+    const double top = cy - rad;
+    const double span = std::max(1.0, 2.0 * rad);
+    for (int y = y0; y < y1; ++y) {
+        const double t = std::clamp((y + 0.5 - top) / span, 0.0, 1.0);
+        const int cr = static_cast<int>(std::lround(tr + (br - tr) * t));
+        const int cg = static_cast<int>(std::lround(tg + (bg - tg) * t));
+        const int cb = static_cast<int>(std::lround(tb + (bb - tb) * t));
+        const int ca_base = static_cast<int>(std::lround(ta + (ba - ta) * t));
+        for (int x = x0; x < x1; ++x) {
+            const double dx = x + 0.5 - cx;
+            const double dy = y + 0.5 - cy;
+            const double d = std::sqrt(dx * dx + dy * dy);
+            const double cov = std::clamp(0.5 + rad - d, 0.0, 1.0);
+            if (cov <= 0.0) continue;
+            const int a8 = static_cast<int>(ca_base * cov + 0.5);
+            if (a8 > 0) blend_px_alpha(g_bits, g_width, g_height, x, y, cr, cg, cb, a8);
+        }
+    }
+}
+
+void stroke_circle(int cx, int cy, double rad, double thickness, int cr, int cg, int cb,
+                   int ca) {
+    if (rad <= 0 || thickness <= 0 || ca <= 0) return;
+    const double half = thickness * 0.5;
+    const int x0 = std::max(0, static_cast<int>(std::floor(cx - rad - half - 1)));
+    const int x1 = std::min(g_width, static_cast<int>(std::ceil(cx + rad + half + 1)));
+    const int y0 = std::max(0, static_cast<int>(std::floor(cy - rad - half - 1)));
+    const int y1 = std::min(g_height, static_cast<int>(std::ceil(cy + rad + half + 1)));
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            const double dx = x + 0.5 - cx;
+            const double dy = y + 0.5 - cy;
+            const double d = std::fabs(std::sqrt(dx * dx + dy * dy) - rad);
+            const double cov = std::clamp(0.5 + half - d, 0.0, 1.0);
+            if (cov <= 0.0) continue;
+            blend_px_alpha(g_bits, g_width, g_height, x, y, cr, cg, cb,
+                           static_cast<int>(ca * cov + 0.5));
+        }
+    }
+}
+
+double edge_fn(double ax, double ay, double bx, double by, double px, double py) {
+    return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+}
+
+void fill_triangle(double ax, double ay, double bx, double by, double cx, double cy, int cr,
+                   int cg, int cb, int ca) {
+    if (ca <= 0) return;
+    const double area = edge_fn(ax, ay, bx, by, cx, cy);
+    if (std::fabs(area) < 1e-6) return;
+    const double sign = area > 0 ? 1.0 : -1.0;
+    const int x0 = std::max(0, static_cast<int>(std::floor(std::min(ax, std::min(bx, cx)))) - 1);
+    const int x1 = std::min(g_width, static_cast<int>(std::ceil(std::max(ax, std::max(bx, cx)))) + 1);
+    const int y0 = std::max(0, static_cast<int>(std::floor(std::min(ay, std::min(by, cy)))) - 1);
+    const int y1 = std::min(g_height, static_cast<int>(std::ceil(std::max(ay, std::max(by, cy)))) + 1);
+    const int ss = 3;
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            int hits = 0;
+            for (int sy = 0; sy < ss; ++sy) {
+                for (int sx = 0; sx < ss; ++sx) {
+                    const double px = x + (sx + 0.5) / ss;
+                    const double py = y + (sy + 0.5) / ss;
+                    const double e0 = sign * edge_fn(ax, ay, bx, by, px, py);
+                    const double e1 = sign * edge_fn(bx, by, cx, cy, px, py);
+                    const double e2 = sign * edge_fn(cx, cy, ax, ay, px, py);
+                    if (e0 >= 0 && e1 >= 0 && e2 >= 0) ++hits;
+                }
+            }
+            if (hits == 0) continue;
+            const int a8 = ca * hits / (ss * ss);
+            if (a8 > 0) blend_px_alpha(g_bits, g_width, g_height, x, y, cr, cg, cb, a8);
+        }
+    }
+}
+
+void stroke_segment(double ax, double ay, double bx, double by, double thickness, int cr,
+                    int cg, int cb, int ca) {
+    if (thickness <= 0 || ca <= 0) return;
+    const double r = thickness * 0.5;
+    const int x0 = std::max(0, static_cast<int>(std::floor(std::min(ax, bx) - r - 1)));
+    const int x1 = std::min(g_width, static_cast<int>(std::ceil(std::max(ax, bx) + r + 1)));
+    const int y0 = std::max(0, static_cast<int>(std::floor(std::min(ay, by) - r - 1)));
+    const int y1 = std::min(g_height, static_cast<int>(std::ceil(std::max(ay, by) + r + 1)));
+    const double dx = bx - ax;
+    const double dy = by - ay;
+    const double len2 = dx * dx + dy * dy;
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            double t = 0.0;
+            if (len2 > 1e-9) {
+                t = std::clamp(((x + 0.5 - ax) * dx + (y + 0.5 - ay) * dy) / len2, 0.0, 1.0);
+            }
+            const double px = ax + dx * t;
+            const double py = ay + dy * t;
+            const double d = std::sqrt((x + 0.5 - px) * (x + 0.5 - px) +
+                                       (y + 0.5 - py) * (y + 0.5 - py));
+            const double cov = std::clamp(0.5 + r - d, 0.0, 1.0);
+            if (cov <= 0.0) continue;
+            blend_px_alpha(g_bits, g_width, g_height, x, y, cr, cg, cb,
+                           static_cast<int>(ca * cov + 0.5));
+        }
+    }
+}
+
+void fill_arrow_head(double tip_x, double tip_y, double dir_x, double dir_y, double size,
+                     int cr, int cg, int cb, int ca) {
+    const double len = std::sqrt(dir_x * dir_x + dir_y * dir_y);
+    if (len < 1e-6 || size <= 0) return;
+    const double ux = dir_x / len;
+    const double uy = dir_y / len;
+    const double bx = tip_x - ux * size;
+    const double by = tip_y - uy * size;
+    const double px = -uy;
+    const double py = ux;
+    const double hw = size * 0.55;
+    fill_triangle(tip_x, tip_y, bx + px * hw, by + py * hw, bx - px * hw, by - py * hw, cr,
+                  cg, cb, ca);
+}
+
+void draw_arrow_line(double ax, double ay, double bx, double by, double th, double head,
+                     int cr, int cg, int cb, int ca) {
+    const double dx = bx - ax;
+    const double dy = by - ay;
+    const double len = std::sqrt(dx * dx + dy * dy);
+    if (len < 1e-6) return;
+    const double ux = dx / len;
+    const double uy = dy / len;
+    stroke_segment(ax, ay, bx - ux * head * 0.35, by - uy * head * 0.35, th, cr, cg, cb, ca);
+    fill_arrow_head(bx, by, ux, uy, head, cr, cg, cb, ca);
 }
 
 /* Draw a UTF-8 string with ellipsis via GDI into a temp DIB, then blend the
@@ -1326,15 +1486,17 @@ void collect_widget_align_targets(int skip, std::vector<ydalign::Rect>& targets)
 
 struct MusicLayout {
     RECT menu;
+    RECT prev;
     RECT play;
     RECT next;
-    RECT loop;
+    RECT mode;
+    RECT visual_btn;
+    RECT visual;
     RECT progress;
-    RECT equalizer;
+    RECT time_cur;
+    RECT time_total;
     int track_y;
     int track_h;
-    int time_y;
-    int time_h;
 };
 
 MusicLayout music_layout(int l, int t, int r, int b) {
@@ -1342,18 +1504,37 @@ MusicLayout music_layout(int l, int t, int r, int b) {
     MusicLayout m = {};
     const int margin = wsc(10);
     m.menu = {r - g_title_btn_w, t, r, t + g_title_h};
-    m.track_y = t + g_title_h + wsc(4);
+    m.track_y = t + g_title_h + wsc(2);
     m.track_h = wsc(18);
-    m.progress = {l + margin, t + g_title_h + wsc(26), r - margin,
-                  t + g_title_h + wsc(26) + wsc(4)};
-    m.time_y = t + g_title_h + wsc(32);
-    m.time_h = wsc(14);
-    const int by = t + g_title_h + wsc(48);
-    const int bh = wsc(30);
-    m.play = {l + margin, by, l + margin + wsc(62), by + bh};
-    m.next = {m.play.right + wsc(4), by, m.play.right + wsc(4) + wsc(44), by + bh};
-    m.loop = {m.next.right + wsc(4), by, m.next.right + wsc(4) + wsc(50), by + bh};
-    m.equalizer = {m.loop.right + wsc(6), by, r - margin, by + bh};
+
+    /* Visualizer sits above the progress bar and playback controls. */
+    const int vis_top = m.track_y + m.track_h + wsc(2);
+    const int vis_h = wsc(42);
+    m.visual = {l + margin, vis_top, r - margin, vis_top + vis_h};
+
+    /* Progress bar row: elapsed time on the left end, total duration on the right. */
+    const int prog_row_y = m.visual.bottom + wsc(6);
+    const int row_h = wsc(14);
+    const int bar_h = wsc(4);
+    const int bar_y = prog_row_y + (row_h - bar_h) / 2;
+    const int tw = wsc(38);
+    m.time_cur = {l + margin, prog_row_y, l + margin + tw, prog_row_y + row_h};
+    m.time_total = {r - margin - tw, prog_row_y, r - margin, prog_row_y + row_h};
+    m.progress = {m.time_cur.right + wsc(4), bar_y, m.time_total.left - wsc(4), bar_y + bar_h};
+
+    /* Playback control row: prev / play / next centered, mode & visualizer on sides. */
+    const int by = prog_row_y + row_h + wsc(6);
+    const int bh = wsc(34);
+    const int cx = (l + r) / 2;
+    const int pw = wsc(56);
+    const int sw = wsc(38);
+    const int gap = wsc(6);
+    m.play = {cx - pw / 2, by, cx - pw / 2 + pw, by + bh};
+    m.prev = {m.play.left - gap - sw, by, m.play.left - gap, by + bh};
+    m.next = {m.play.right + gap, by, m.play.right + gap + sw, by + bh};
+    const int bw = wsc(34);
+    m.mode = {l + margin, by, l + margin + bw, by + bh};
+    m.visual_btn = {r - margin - bw, by, r - margin, by + bh};
     return m;
 }
 
@@ -1504,11 +1685,48 @@ void music_play_pause() {
     }
 }
 
+int music_random_index() {
+    const int n = static_cast<int>(g_music.tracks.size());
+    if (n <= 1) return g_music.index >= 0 ? g_music.index : 0;
+    static unsigned int seed = 0;
+    if (seed == 0) seed = static_cast<unsigned int>(GetTickCount64() & 0xFFFFFFFFu);
+    seed = seed * 1664525u + 1013904223u;
+    int idx = static_cast<int>((seed >> 8) % static_cast<unsigned int>(n));
+    if (idx == g_music.index) idx = (idx + 1) % n;
+    return idx;
+}
+
 void music_next() {
     if (g_music.tracks.empty()) music_scan();
     const int n = static_cast<int>(g_music.tracks.size());
     if (n <= 0) return;
-    const int start = g_music.index >= 0 ? (g_music.index + 1) % n : 0;
+    int start = 0;
+    if (g_music.play_mode == 2) {
+        start = music_random_index();
+    } else {
+        start = g_music.index >= 0 ? (g_music.index + 1) % n : 0;
+    }
+    music_play_from(start);
+}
+
+void music_prev() {
+    if (g_music.tracks.empty()) music_scan();
+    const int n = static_cast<int>(g_music.tracks.size());
+    if (n <= 0) return;
+    if (g_music.mci_open && g_music.pos_ms > 3000) {
+        mci_ok(L"seek ydmusic to start");
+        mci_ok(L"play ydmusic");
+        g_music.pos_ms = 0;
+        g_music.playing = true;
+        g_music.paused = false;
+        return;
+    }
+    int start = 0;
+    if (g_music.play_mode == 2) {
+        start = music_random_index();
+    } else {
+        start = g_music.index >= 0 ? (g_music.index - 1 + n) % n : 0;
+    }
     music_play_from(start);
 }
 
@@ -1518,7 +1736,7 @@ void music_tick() {
     if (g_music.mci_open && g_music.playing && !g_music.paused) {
         const std::wstring mode = mci_query(L"status ydmusic mode");
         if (_wcsicmp(mode.c_str(), L"stopped") == 0) {
-            if (g_music.loop_one) {
+            if (g_music.play_mode == 1) {
                 mci_ok(L"seek ydmusic to start");
                 mci_ok(L"play ydmusic");
                 g_music.pos_ms = 0;
@@ -1608,6 +1826,26 @@ void browse_music_dir_from_widget() {
     ILFree(pidl);
 }
 
+const wchar_t* kMusicVisualZh[4] = {L"柱状图", L"声波", L"涟漪", L"关闭"};
+const wchar_t* kMusicVisualEn[4] = {L"Bars", L"Wave", L"Ripple", L"Off"};
+const wchar_t* kMusicModeZh[3] = {L"列表循环", L"单曲循环", L"随机播放"};
+const wchar_t* kMusicModeEn[3] = {L"Repeat all", L"Repeat one", L"Shuffle"};
+
+void show_music_visual_menu(POINT pt) {
+    const bool en = g_lang == 1;
+    HMENU menu = CreatePopupMenu();
+    for (int i = 0; i < 4; ++i) {
+        AppendMenuW(menu, MF_STRING | (g_music.visual == i ? MF_CHECKED : 0),
+                    static_cast<UINT>(10 + i), en ? kMusicVisualEn[i] : kMusicVisualZh[i]);
+    }
+    SetForegroundWindow(g_grid_hwnd);
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0,
+                             g_grid_hwnd, nullptr);
+    PostMessageW(g_grid_hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    if (cmd >= 10 && cmd <= 13) g_music.visual = cmd - 10;
+}
+
 void show_music_menu() {
     const bool en = g_lang == 1;
     HMENU menu = CreatePopupMenu();
@@ -1617,6 +1855,23 @@ void show_music_menu() {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 1, en ? L"Choose music folder..." : L"设置音乐来源...");
     AppendMenuW(menu, MF_STRING, 2, en ? L"Open settings" : L"打开设置");
+
+    HMENU mode_menu = CreatePopupMenu();
+    for (int i = 0; i < 3; ++i) {
+        AppendMenuW(mode_menu, MF_STRING | (g_music.play_mode == i ? MF_CHECKED : 0),
+                    static_cast<UINT>(20 + i), en ? kMusicModeEn[i] : kMusicModeZh[i]);
+    }
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(mode_menu),
+                en ? L"Play mode" : L"播放模式");
+
+    HMENU vis_menu = CreatePopupMenu();
+    for (int i = 0; i < 4; ++i) {
+        AppendMenuW(vis_menu, MF_STRING | (g_music.visual == i ? MF_CHECKED : 0),
+                    static_cast<UINT>(10 + i), en ? kMusicVisualEn[i] : kMusicVisualZh[i]);
+    }
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(vis_menu),
+                en ? L"Visual effect" : L"可视化效果");
+
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 3, en ? L"Close player" : L"关闭播放器");
 
@@ -1633,6 +1888,12 @@ void show_music_menu() {
         if (g_event_cb) g_event_cb(11, 0, 0, 0, 0, 0);
     } else if (cmd == 3) {
         close_music_widget();
+    } else if (cmd >= 10 && cmd <= 13) {
+        g_music.visual = cmd - 10;
+        render();
+    } else if (cmd >= 20 && cmd <= 22) {
+        g_music.play_mode = cmd - 20;
+        render();
     }
 }
 
@@ -1697,36 +1958,341 @@ void draw_widget_grip(int l, int t, int r, int b, int dock) {
     }
 }
 
-void draw_music_button(const RECT& rc, const char* label, int kind, bool hovered, HFONT font) {
-    /* kind: 0 secondary, 1 primary (play), 2 active (loop on) */
-    int cr = 255, cg = 255, cb = 255, ca = 46;
-    int tr = g_theme.text_r, tg = g_theme.text_g, tb = g_theme.text_b, ta = g_theme.text_a;
+int measure_text_px(const char* utf8, HFONT font);
+
+/* Circular glass / glow button background for the music player. */
+void draw_music_circle_bg(int cx, int cy, int radius, int kind, bool hovered) {
+    const double r = radius;
+    if (r <= 0) return;
     if (kind == 1) {
-        cr = hovered ? 130 : 104;
-        cg = hovered ? 200 : 172;
-        cb = 255;
-        ca = 238;
-        tr = tg = tb = 255;
-        ta = 245;
+        /* Primary play/pause: blue-indigo gradient with soft halo and glossy top. */
+        stroke_circle(cx, cy, r + 2.4, hovered ? 2.8 : 1.8, 120, 190, 255, hovered ? 130 : 60);
+        fill_circle_vgrad(cx, cy, r, 136, 198, 255, 250, 74, 112, 242, 244);
+        if (hovered) fill_circle_vgrad(cx, cy, r, 170, 216, 255, 58, 120, 160, 255, 9);
+        stroke_circle(cx, cy, r - 0.6, 1.2, 255, 255, 255, hovered ? 130 : 72);
+        fill_circle(cx, cy - static_cast<int>(r * 0.42), r * 0.34, 255, 255, 255, 42);
     } else if (kind == 2) {
-        cr = hovered ? 96 : 74;
-        cg = hovered ? 232 : 210;
-        cb = hovered ? 140 : 118;
-        ca = 235;
-        tr = tg = tb = 255;
-        ta = 245;
-    } else if (hovered) {
-        cr = 255;
-        cg = 255;
-        cb = 255;
-        ca = 82;
+        /* Active mode (single loop): emerald gradient. */
+        stroke_circle(cx, cy, r + 2.0, hovered ? 2.4 : 1.6, 110, 240, 168, hovered ? 120 : 56);
+        fill_circle_vgrad(cx, cy, r, 128, 238, 166, 248, 44, 178, 118, 240);
+        stroke_circle(cx, cy, r - 0.6, 1.1, 255, 255, 255, hovered ? 125 : 70);
+    } else {
+        /* Secondary: frosted glass disc with rim highlight. */
+        fill_circle_vgrad(cx, cy, r, 255, 255, 255, hovered ? 76 : 36, 198, 216, 250,
+                          hovered ? 34 : 12);
+        stroke_circle(cx, cy, r - 0.5, 1.2, 255, 255, 255, hovered ? 150 : 64);
+        if (hovered) stroke_circle(cx, cy, r + 2.0, 1.6, 150, 200, 255, 70);
     }
-    const double rad = std::min((rc.bottom - rc.top) * 0.5, 9.0 * g_ui_scale);
-    fill_round_rect(g_bits, g_width, g_height, rc.left, rc.top, rc.right, rc.bottom, rad, cr, cg,
-                    cb, ca);
-    draw_text_clipped(g_bits, g_width, g_height, rc.left, rc.top + 1, label, tr, tg, tb, ta,
-                      rc.right - rc.left, rc.bottom - rc.top - 2, true, font);
 }
+
+const char* music_tooltip_text(int hover) {
+    const bool en = g_lang == 1;
+    switch (hover) {
+        case 2:
+            if (g_music.playing && !g_music.paused) return en ? "Pause" : "暂停";
+            return en ? "Play" : "播放";
+        case 6:
+            return en ? "Previous track" : "上一曲";
+        case 3:
+            return en ? "Next track" : "下一曲";
+        case 4:
+            if (g_music.play_mode == 1) {
+                return en ? "Repeat one (click to switch)" : "单曲循环（点击切换）";
+            }
+            if (g_music.play_mode == 2) {
+                return en ? "Shuffle (click to switch)" : "随机播放（点击切换）";
+            }
+            return en ? "Repeat all (click to switch)" : "列表循环（点击切换）";
+        case 7:
+            if (g_music.visual == 1) {
+                return en ? "Visualizer: Wave (click to switch)" : "可视化：声波（点击切换）";
+            }
+            if (g_music.visual == 2) {
+                return en ? "Visualizer: Ripple (click to switch)" : "可视化：涟漪（点击切换）";
+            }
+            if (g_music.visual == 3) {
+                return en ? "Visualizer: Off (click to switch)" : "可视化：关闭（点击切换）";
+            }
+            return en ? "Visualizer: Bars (click to switch)" : "可视化：柱状图（点击切换）";
+        case 5:
+            return en ? "Player menu" : "播放器菜单";
+        default:
+            return nullptr;
+    }
+}
+
+void draw_music_tooltip(const RECT& widget, const MusicLayout& m, int hover) {
+    const char* text = music_tooltip_text(hover);
+    if (!text || !*text) return;
+    RECT anchor = {0, 0, 0, 0};
+    switch (hover) {
+        case 2:
+            anchor = m.play;
+            break;
+        case 3:
+            anchor = m.next;
+            break;
+        case 4:
+            anchor = m.mode;
+            break;
+        case 5:
+            anchor = m.menu;
+            break;
+        case 6:
+            anchor = m.prev;
+            break;
+        case 7:
+            anchor = m.visual_btn;
+            break;
+        default:
+            return;
+    }
+    const int th = wsc(22);
+    const int pad = wsc(9);
+    const int text_w = measure_text_px(text, g_item_font);
+    const int max_w =
+        std::max(wsc(40), static_cast<int>(widget.right - widget.left) - wsc(8));
+    const int tw = std::min(max_w, text_w + pad * 2);
+    const int acx = (anchor.left + anchor.right) / 2;
+    const int min_x = static_cast<int>(widget.left) + wsc(4);
+    const int max_x =
+        std::max(min_x, static_cast<int>(widget.right) - wsc(4) - tw);
+    const int x = std::clamp(acx - tw / 2, min_x, max_x);
+    int y = widget.top - th - wsc(7);
+    if (y < 2) y = widget.bottom + wsc(7);
+    const double rad = th * 0.5;
+    fill_round_rect(g_bits, g_width, g_height, x, y, x + tw, y + th, rad, 20, 24, 38, 242);
+    stroke_round_rect(g_bits, g_width, g_height, x, y, x + tw, y + th, rad, 1.0, 160, 200, 255,
+                      88);
+    draw_text_clipped(g_bits, g_width, g_height, x + pad, y + 1, text, 240, 246, 255, 248,
+                      tw - pad * 2, th - 2, true, g_item_font);
+}
+
+void draw_icon_prev(int cx, int cy, int sz, int cr, int cg, int cb, int ca) {
+    const double h = sz * 0.42;
+    const double w = sz * 0.36;
+    const double bar_w = std::max(2.0, sz * 0.15);
+    const double left = cx - sz * 0.46;
+    fill_round_rect(g_bits, g_width, g_height, static_cast<int>(std::lround(left)),
+                    static_cast<int>(std::lround(cy - h)),
+                    static_cast<int>(std::lround(left + bar_w)),
+                    static_cast<int>(std::lround(cy + h)), bar_w * 0.45, cr, cg, cb, ca);
+    const double tx = left + bar_w + sz * 0.05;
+    fill_triangle(tx + w, cy - h, tx + w, cy + h, tx, cy, cr, cg, cb, ca);
+}
+
+void draw_icon_next(int cx, int cy, int sz, int cr, int cg, int cb, int ca) {
+    const double h = sz * 0.42;
+    const double w = sz * 0.36;
+    const double bar_w = std::max(2.0, sz * 0.15);
+    const double right = cx + sz * 0.46;
+    fill_round_rect(g_bits, g_width, g_height, static_cast<int>(std::lround(right - bar_w)),
+                    static_cast<int>(std::lround(cy - h)),
+                    static_cast<int>(std::lround(right)),
+                    static_cast<int>(std::lround(cy + h)), bar_w * 0.45, cr, cg, cb, ca);
+    const double tx = right - bar_w - sz * 0.05;
+    fill_triangle(tx - w, cy - h, tx - w, cy + h, tx, cy, cr, cg, cb, ca);
+}
+
+void draw_icon_play(int cx, int cy, int sz, int cr, int cg, int cb, int ca) {
+    const double h = sz * 0.46;
+    const double w = sz * 0.42;
+    const double x = cx - w * 0.38;
+    fill_triangle(x, cy - h, x, cy + h, x + w, cy, cr, cg, cb, ca);
+}
+
+void draw_icon_pause(int cx, int cy, int sz, int cr, int cg, int cb, int ca) {
+    const double h = sz * 0.46;
+    const double bw = sz * 0.24;
+    const double gap = sz * 0.16;
+    fill_round_rect(g_bits, g_width, g_height, static_cast<int>(std::lround(cx - gap - bw)),
+                    static_cast<int>(std::lround(cy - h)),
+                    static_cast<int>(std::lround(cx - gap)),
+                    static_cast<int>(std::lround(cy + h)), bw * 0.35, cr, cg, cb, ca);
+    fill_round_rect(g_bits, g_width, g_height, static_cast<int>(std::lround(cx + gap)),
+                    static_cast<int>(std::lround(cy - h)),
+                    static_cast<int>(std::lround(cx + gap + bw)),
+                    static_cast<int>(std::lround(cy + h)), bw * 0.35, cr, cg, cb, ca);
+}
+
+void draw_icon_mode(int cx, int cy, int sz, int mode, int cr, int cg, int cb, int ca) {
+    const double th = std::max(2.0, sz * 0.10);
+    const double hw = sz * 0.46;
+    const double head = sz * 0.24;
+    if (mode == 2) {
+        /* Shuffle: two crossing arrows pointing to the right. */
+        const double hh = sz * 0.30;
+        draw_arrow_line(cx - hw, cy - hh, cx + hw, cy + hh, th, head, cr, cg, cb, ca);
+        draw_arrow_line(cx - hw, cy + hh, cx + hw, cy - hh, th, head, cr, cg, cb, ca);
+        return;
+    }
+    /* Repeat all / repeat one: rounded loop with two arrow heads on the edges. */
+    const double hh = sz * 0.32;
+    const double rad = hh * 0.58;
+    stroke_round_rect(g_bits, g_width, g_height, static_cast<int>(std::lround(cx - hw)),
+                      static_cast<int>(std::lround(cy - hh)),
+                      static_cast<int>(std::lround(cx + hw)),
+                      static_cast<int>(std::lround(cy + hh)), rad, th, cr, cg, cb, ca);
+    const double edge_r = cx + hw - rad;
+    const double edge_l = cx - hw + rad;
+    fill_arrow_head(edge_r + head * 0.25, cy - hh, 1.0, 0.0, head, cr, cg, cb, ca);
+    fill_arrow_head(edge_l - head * 0.25, cy + hh, -1.0, 0.0, head, cr, cg, cb, ca);
+    if (mode == 1) {
+        /* Vector digit "1" inside the loop. */
+        const double bh = hh * 0.95;
+        const double bar_w = std::max(1.8, sz * 0.11);
+        fill_round_rect(g_bits, g_width, g_height,
+                        static_cast<int>(std::lround(cx - bar_w * 0.5)),
+                        static_cast<int>(std::lround(cy - bh * 0.5)),
+                        static_cast<int>(std::lround(cx + bar_w * 0.5)),
+                        static_cast<int>(std::lround(cy + bh * 0.5)), bar_w * 0.35, cr, cg, cb,
+                        ca);
+        fill_triangle(cx - bar_w * 0.5, cy - bh * 0.5, cx - bar_w * 0.5, cy - bh * 0.08,
+                      cx - bar_w * 2.4, cy - bh * 0.0, cr, cg, cb, ca);
+    }
+}
+
+void draw_icon_visual(int cx, int cy, int sz, int effect, int cr, int cg, int cb, int ca) {
+    const double th = std::max(2.0, sz * 0.13);
+    if (effect == 1) {
+        /* Wave: sine polyline. */
+        const double hw = sz * 0.48;
+        const double amp = sz * 0.22;
+        double px = cx - hw;
+        double py = cy;
+        for (int i = 1; i <= 8; ++i) {
+            const double u = static_cast<double>(i) / 8.0;
+            const double x = cx - hw + 2.0 * hw * u;
+            const double y = cy + amp * std::sin(u * 6.2831853);
+            stroke_segment(px, py, x, y, th, cr, cg, cb, ca);
+            px = x;
+            py = y;
+        }
+    } else if (effect == 2) {
+        /* Ripple: concentric rings. */
+        stroke_circle(cx, cy, sz * 0.46, th, cr, cg, cb, ca);
+        stroke_circle(cx, cy, sz * 0.24, th, cr, cg, cb, ca);
+        fill_circle(cx, cy, std::max(2.0, sz * 0.10), cr, cg, cb, ca);
+    } else {
+        /* Bars (used for both bars effect and the dimmed "off" state). */
+        const double bw = sz * 0.18;
+        const double gap = sz * 0.13;
+        const double total = bw * 3 + gap * 2;
+        const double x0 = cx - total * 0.5;
+        const double base_y = cy + sz * 0.46;
+        static const double kH[3] = {0.55, 1.0, 0.72};
+        for (int i = 0; i < 3; ++i) {
+            const double h = sz * 0.92 * kH[i];
+            const int bx = static_cast<int>(std::lround(x0 + i * (bw + gap)));
+            fill_round_rect(g_bits, g_width, g_height, bx, static_cast<int>(std::lround(base_y - h)),
+                            static_cast<int>(std::lround(bx + bw)),
+                            static_cast<int>(std::lround(base_y)), bw * 0.5, cr, cg, cb, ca);
+        }
+    }
+}
+
+void draw_music_wave_layer(const RECT& rc, double freq, double phase, double amp_frac,
+                           bool playing, int cr, int cg, int cb, int base_a) {
+    const int vw = rc.right - rc.left;
+    const int vh = rc.bottom - rc.top;
+    if (vw <= 0 || vh <= 0) return;
+    const double mid = rc.top + vh * 0.52;
+    const double amp = vh * (playing ? amp_frac : amp_frac * 0.28);
+    for (int x = rc.left; x < rc.right; ++x) {
+        const double u = static_cast<double>(x - rc.left) / static_cast<double>(vw);
+        const double angle = u * 6.2831853 * freq + phase;
+        const double y =
+            mid + amp * std::sin(angle) + amp * 0.35 * std::sin(angle * 1.7 + 1.1);
+        const int top_y = std::clamp(static_cast<int>(std::lround(y)), static_cast<int>(rc.top),
+                                     static_cast<int>(rc.bottom) - 1);
+        const int col_h = rc.bottom - top_y;
+        for (int py = top_y; py < rc.bottom; ++py) {
+            const double depth =
+                static_cast<double>(py - top_y) / static_cast<double>(std::max(1, col_h));
+            int a = static_cast<int>(base_a * (1.0 - 0.82 * depth));
+            if (py - top_y < 2) a = std::min(255, a + 95);
+            if (a > 0) blend_px_alpha(g_bits, g_width, g_height, x, py, cr, cg, cb, a);
+        }
+    }
+}
+
+void draw_music_visualizer(const RECT& rc, bool playing) {
+    const int effect = g_music.visual;
+    if (effect == 3) return;
+    const int l = rc.left;
+    const int r = rc.right;
+    const int t = rc.top;
+    const int b = rc.bottom;
+    const int vw = r - l;
+    const int vh = b - t;
+    if (vw < 8 || vh < 6) return;
+
+    if (effect == 0) {
+        /* Equalizer bars. */
+        static const int kCols[5][3] = {{104, 200, 255},
+                                        {140, 170, 255},
+                                        {192, 132, 252},
+                                        {244, 114, 182},
+                                        {255, 176, 96}};
+        const int gap = std::max(2, wsc(3));
+        const int bw = std::max(3, wsc(5));
+        int count = (vw + gap) / (bw + gap);
+        count = std::clamp(count, 5, 48);
+        const int total = count * bw + (count - 1) * gap;
+        const int start = l + (vw - total) / 2;
+        for (int i = 0; i < count; ++i) {
+            const double norm = count > 1 ? static_cast<double>(i) / (count - 1) : 0.0;
+            double factor = 0.1;
+            if (playing) {
+                const double w1 = 0.5 + 0.5 * std::sin(g_music.anim * (0.55 + 0.25 * std::sin(i * 0.7)) +
+                                                      i * 0.55);
+                const double w2 = 0.5 + 0.5 * std::sin(g_music.anim * 1.45 + i * 1.13 + 1.2);
+                const double env = 0.5 + 0.5 * std::sin(norm * 3.14159);
+                factor = (0.16 + 0.84 * std::clamp(w1 * 0.62 + w2 * 0.38, 0.0, 1.0)) *
+                         (0.65 + 0.35 * env);
+            } else {
+                factor = 0.1 + 0.08 * (0.5 + 0.5 * std::sin(i * 0.9 + 1.0));
+            }
+            const int bh = std::clamp(static_cast<int>(std::lround(vh * factor)), wsc(3), vh);
+            const int ci = std::clamp(i * 4 / std::max(1, count - 1), 0, 4);
+            const int x = start + i * (bw + gap);
+            fill_round_rect(g_bits, g_width, g_height, x, b - bh, x + bw, b, bw * 0.5,
+                            kCols[ci][0], kCols[ci][1], kCols[ci][2], playing ? 235 : 100);
+        }
+    } else if (effect == 1) {
+        /* Layered smooth waves. */
+        draw_music_wave_layer(rc, 1.7, -g_music.anim * 0.24 + 1.9, 0.30, playing, 92, 150, 250,
+                              playing ? 100 : 55);
+        draw_music_wave_layer(rc, 2.3, g_music.anim * 0.36, 0.40, playing, 236, 128, 226,
+                              playing ? 135 : 62);
+    } else if (effect == 2) {
+        /* Expanding ripples from the center. */
+        const double cx = l + vw * 0.5;
+        const double cy = t + vh * 0.5;
+        const double maxr = std::min(vw * 0.5, vh * 0.92);
+        if (playing) {
+            for (int k = 0; k < 3; ++k) {
+                const double phase = std::fmod(g_music.anim * 0.11 + k / 3.0, 1.0);
+                const double rad = maxr * (0.16 + 0.84 * phase);
+                const int alpha = static_cast<int>(215 * (1.0 - phase));
+                stroke_circle(static_cast<int>(std::lround(cx)), static_cast<int>(std::lround(cy)),
+                              rad, std::max(1.6, static_cast<double>(wsc(2))), 116, 198, 255,
+                              alpha);
+            }
+        } else {
+            stroke_circle(static_cast<int>(std::lround(cx)), static_cast<int>(std::lround(cy)),
+                          maxr * 0.42, std::max(1.4, static_cast<double>(wsc(2))), 150, 185, 235,
+                          85);
+            stroke_circle(static_cast<int>(std::lround(cx)), static_cast<int>(std::lround(cy)),
+                          maxr * 0.78, std::max(1.4, static_cast<double>(wsc(2))), 150, 185, 235,
+                          50);
+        }
+        fill_circle(static_cast<int>(std::lround(cx)), static_cast<int>(std::lround(cy)),
+                    std::max(2.0, vh * 0.085), 150, 218, 255, playing ? 230 : 105);
+    }
+}
+
+int measure_text_px(const char* utf8, HFONT font);
 
 void draw_music_widget() {
     if (!g_music.open) return;
@@ -1747,10 +2313,12 @@ void draw_music_widget() {
                       en ? "Music player" : "音乐播放器", g_theme.title_r, g_theme.title_g,
                       g_theme.title_b, g_theme.title_a, title_w, g_title_h - 2 * g_pad_y, false,
                       g_title_font);
-    draw_text_clipped(g_bits, g_width, g_height, m.menu.left, t + 2, "\xE2\x9A\x99",
+    draw_music_circle_bg((m.menu.left + m.menu.right) / 2, (m.menu.top + m.menu.bottom) / 2,
+                         wsc(11), 0, g_music.hover == 5);
+    draw_text_clipped(g_bits, g_width, g_height, m.menu.left, m.menu.top + 1, "\xE2\x9A\x99",
                       g_theme.title_r, g_theme.title_g, g_theme.title_b,
-                      g_music.hover == 5 ? 255 : g_theme.title_a, g_title_btn_w, g_title_h - 4,
-                      true, g_symbol_font);
+                      g_music.hover == 5 ? 255 : std::max(g_theme.title_a, 205), g_title_btn_w,
+                      g_title_h - 4, true, g_symbol_font);
 
     std::string line;
     if (g_music.dir.empty()) {
@@ -1758,8 +2326,7 @@ void draw_music_widget() {
     } else if (g_music.tracks.empty()) {
         line = en ? "No playable music in folder" : "目录中没有可播放的音乐";
     } else {
-        const int idx = g_music.index >= 0 ? g_music.index
-                                           : 0;
+        const int idx = g_music.index >= 0 ? g_music.index : 0;
         char num[32] = {0};
         snprintf(num, sizeof(num), "%d/%d  ", idx + 1,
                  static_cast<int>(g_music.tracks.size()));
@@ -1769,7 +2336,10 @@ void draw_music_widget() {
                       g_theme.text_r, g_theme.text_g, g_theme.text_b, g_theme.text_a,
                       (r - l) - wsc(24), m.track_h, false, g_item_font);
 
-    /* Progress bar */
+    const bool playing_now = g_music.playing && !g_music.paused;
+    draw_music_visualizer(m.visual, playing_now);
+
+    /* Progress bar with elapsed and total time at its two ends. */
     fill_round_rect(g_bits, g_width, g_height, m.progress.left, m.progress.top,
                     m.progress.right, m.progress.bottom, 2.0, 255, 255, 255, 60);
     double frac = 0.0;
@@ -1783,48 +2353,75 @@ void draw_music_widget() {
         fill_round_rect(g_bits, g_width, g_height, m.progress.left, m.progress.top,
                         m.progress.left + fill_w, m.progress.bottom, 2.0, 110, 190, 255, 240);
     }
-
-    const std::string time_text = fmt_mmss(g_music.pos_ms) + " / " + fmt_mmss(g_music.length_ms);
-    draw_text_clipped(g_bits, g_width, g_height, l + wsc(12), m.time_y, time_text.c_str(),
+    const std::string cur_text = fmt_mmss(g_music.pos_ms);
+    draw_text_clipped(g_bits, g_width, g_height, m.time_cur.left, m.time_cur.top, cur_text.c_str(),
                       g_theme.text_r, g_theme.text_g, g_theme.text_b, g_theme.text_a,
-                      (r - l) - wsc(24), m.time_h, false, g_item_font);
-
-    const bool playing_now = g_music.playing && !g_music.paused;
-    draw_music_button(m.play, playing_now ? "II" : "\xE2\x96\xB6", 1, g_music.hover == 2,
-                      g_symbol_font);
-    draw_music_button(m.next, "\xE2\x96\xB6|", 0, g_music.hover == 3, g_symbol_font);
-    draw_music_button(m.loop, en ? "Loop" : "单曲", g_music.loop_one ? 2 : 0, g_music.hover == 4,
+                      m.time_cur.right - m.time_cur.left, m.time_cur.bottom - m.time_cur.top,
+                      false, g_item_font);
+    const std::string dur_text = fmt_mmss(g_music.length_ms);
+    const int dur_w = measure_text_px(dur_text.c_str(), g_item_font);
+    const int dur_maxw = m.time_total.right - m.time_total.left;
+    const int dur_x = m.time_total.right - std::min(dur_w, dur_maxw);
+    draw_text_clipped(g_bits, g_width, g_height, dur_x, m.time_total.top, dur_text.c_str(),
+                      g_theme.text_r, g_theme.text_g, g_theme.text_b, g_theme.text_a,
+                      m.time_total.right - dur_x, m.time_total.bottom - m.time_total.top, false,
                       g_item_font);
 
-    /* Animated equalizer bars while playing */
-    static const int kBarColors[5][3] = {{104, 200, 255},
-                                         {140, 170, 255},
-                                         {192, 132, 252},
-                                         {244, 114, 182},
-                                         {255, 176, 96}};
-    const int eq_w = m.equalizer.right - m.equalizer.left;
-    const int eq_h = m.equalizer.bottom - m.equalizer.top;
-    if (eq_w > 20 && eq_h > 8) {
-        const int bars = 5;
-        const int gap = wsc(3);
-        const int bar_w = std::max(2, (eq_w - gap * (bars - 1)) / bars);
-        for (int i = 0; i < bars; ++i) {
-            double factor = 0.16;
-            if (playing_now) {
-                const double wave =
-                    0.5 + 0.5 * std::sin(g_music.anim * (0.75 + 0.18 * i) + i * 1.35);
-                const double wave2 = 0.5 + 0.5 * std::sin(g_music.anim * 1.9 + i * 0.6);
-                factor = 0.22 + 0.78 * std::clamp(wave * 0.65 + wave2 * 0.35, 0.0, 1.0);
-            }
-            const int bh = std::max(wsc(3), static_cast<int>(std::lround(eq_h * factor)));
-            const int x = m.equalizer.left + i * (bar_w + gap);
-            const int y = m.equalizer.bottom - bh;
-            const int a = playing_now ? 235 : 110;
-            fill_round_rect(g_bits, g_width, g_height, x, y, x + bar_w, m.equalizer.bottom,
-                            bar_w * 0.5, kBarColors[i][0], kBarColors[i][1], kBarColors[i][2],
-                            a);
-        }
+    /* Playback controls: circular glass/glow icon buttons with hover tooltips. */
+    const int isz =
+        std::max(wsc(12), static_cast<int>((m.play.bottom - m.play.top) * 50 / 100));
+    int ir = 255, ig = 255, ib = 255, ia = 245;
+    auto secondary_colors = [&]() {
+        ir = std::max(g_theme.text_r, 210);
+        ig = std::max(g_theme.text_g, 220);
+        ib = std::max(g_theme.text_b, 235);
+        ia = 232;
+    };
+    const int prev_cx = (m.prev.left + m.prev.right) / 2;
+    const int prev_cy = (m.prev.top + m.prev.bottom) / 2;
+    const int play_cx = (m.play.left + m.play.right) / 2;
+    const int play_cy = (m.play.top + m.play.bottom) / 2;
+    const int next_cx = (m.next.left + m.next.right) / 2;
+    const int next_cy = (m.next.top + m.next.bottom) / 2;
+    const int mode_cx = (m.mode.left + m.mode.right) / 2;
+    const int mode_cy = (m.mode.top + m.mode.bottom) / 2;
+    const int vis_cx = (m.visual_btn.left + m.visual_btn.right) / 2;
+    const int vis_cy = (m.visual_btn.top + m.visual_btn.bottom) / 2;
+    const int btn_r = wsc(15);
+    const int play_r =
+        std::max(btn_r, static_cast<int>((m.play.bottom - m.play.top) / 2));
+
+    draw_music_circle_bg(prev_cx, prev_cy, btn_r, 0, g_music.hover == 6);
+    secondary_colors();
+    draw_icon_prev(prev_cx, prev_cy, isz, ir, ig, ib, ia);
+
+    draw_music_circle_bg(play_cx, play_cy, play_r, 1, g_music.hover == 2);
+    if (playing_now) {
+        draw_icon_pause(play_cx, play_cy, isz + wsc(1), 255, 255, 255, 250);
+    } else {
+        draw_icon_play(play_cx, play_cy, isz + wsc(1), 255, 255, 255, 250);
     }
+
+    draw_music_circle_bg(next_cx, next_cy, btn_r, 0, g_music.hover == 3);
+    secondary_colors();
+    draw_icon_next(next_cx, next_cy, isz, ir, ig, ib, ia);
+
+    const int mode_kind = g_music.play_mode == 1 ? 2 : 0;
+    draw_music_circle_bg(mode_cx, mode_cy, btn_r, mode_kind, g_music.hover == 4);
+    if (mode_kind == 2) {
+        ir = ig = ib = 255;
+        ia = 250;
+    } else {
+        secondary_colors();
+    }
+    draw_icon_mode(mode_cx, mode_cy, isz, g_music.play_mode, ir, ig, ib, ia);
+
+    draw_music_circle_bg(vis_cx, vis_cy, btn_r, 0, g_music.hover == 7);
+    secondary_colors();
+    if (g_music.visual == 3) ia = ia * 55 / 100;
+    draw_icon_visual(vis_cx, vis_cy, isz, g_music.visual, ir, ig, ib, ia);
+
+    draw_music_tooltip({l, t, r, b}, m, g_music.hover);
 }
 
 void draw_hw_widget() {
@@ -1855,9 +2452,11 @@ enum WidgetHit {
     WH_MUSIC_BODY,
     WH_MUSIC_TITLE,
     WH_MUSIC_MENU,
+    WH_MUSIC_PREV,
     WH_MUSIC_PLAY,
     WH_MUSIC_NEXT,
     WH_MUSIC_LOOP,
+    WH_MUSIC_VISUAL,
     WH_MUSIC_RESIZE,
     WH_HW_BODY,
     WH_HW_TITLE,
@@ -1879,9 +2478,11 @@ WidgetHit widget_hit(int x, int y) {
             if (g_music.dock != 0 && g_music.slide > 0.55) return WH_MUSIC_BODY;
             const MusicLayout m = music_layout(l, t, r, b);
             if (pt_in_rect(m.menu, x, y)) return WH_MUSIC_MENU;
+            if (pt_in_rect(m.prev, x, y)) return WH_MUSIC_PREV;
             if (pt_in_rect(m.play, x, y)) return WH_MUSIC_PLAY;
             if (pt_in_rect(m.next, x, y)) return WH_MUSIC_NEXT;
-            if (pt_in_rect(m.loop, x, y)) return WH_MUSIC_LOOP;
+            if (pt_in_rect(m.mode, x, y)) return WH_MUSIC_LOOP;
+            if (pt_in_rect(m.visual_btn, x, y)) return WH_MUSIC_VISUAL;
             int flags = 0;
             if (x - l <= g_edge) flags |= 1;
             if (r - x <= g_edge) flags |= 2;
@@ -1918,7 +2519,7 @@ WidgetHit widget_hit(int x, int y) {
     return WH_NONE;
 }
 
-/* Render all grids into the layered window using UpdateLayeredWindow. */
+
 int measure_text_px(const char* utf8, HFONT font) {
     if (!utf8 || !*utf8) return 0;
     std::wstring w = utf8_to_wide(utf8);
@@ -2999,8 +3600,8 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
             if (wh != WH_NONE) {
                 const bool music_hit =
                     wh == WH_MUSIC_BODY || wh == WH_MUSIC_TITLE || wh == WH_MUSIC_MENU ||
-                    wh == WH_MUSIC_PLAY || wh == WH_MUSIC_NEXT || wh == WH_MUSIC_LOOP ||
-                    wh == WH_MUSIC_RESIZE;
+                    wh == WH_MUSIC_PREV || wh == WH_MUSIC_PLAY || wh == WH_MUSIC_NEXT ||
+                    wh == WH_MUSIC_LOOP || wh == WH_MUSIC_VISUAL || wh == WH_MUSIC_RESIZE;
                 if (music_hit && g_music.slide > 0.05) {
                     /* Clicking a docked/hidden widget expands it first. */
                     g_music.slide = 0.0;
@@ -3024,6 +3625,10 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                     case WH_MUSIC_MENU:
                         show_music_menu();
                         break;
+                    case WH_MUSIC_PREV:
+                        music_prev();
+                        render();
+                        break;
                     case WH_MUSIC_PLAY:
                         music_play_pause();
                         render();
@@ -3033,9 +3638,16 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                         render();
                         break;
                     case WH_MUSIC_LOOP:
-                        g_music.loop_one = !g_music.loop_one;
+                        g_music.play_mode = (g_music.play_mode + 1) % 3;
                         render();
                         break;
+                    case WH_MUSIC_VISUAL: {
+                        POINT cur;
+                        GetCursorPos(&cur);
+                        show_music_visual_menu(cur);
+                        render();
+                        break;
+                    }
                     case WH_MUSIC_RESIZE:
                     case WH_HW_RESIZE: {
                         const bool is_music = (wh == WH_MUSIC_RESIZE);
@@ -3204,8 +3816,8 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                     g_widget_resize_moved = true;
                 }
                 const bool is_music = g_widget_resize == 1;
-                const int min_w = is_music ? wsc(230) : wsc(210);
-                const int min_h = is_music ? wsc(112) : wsc(190);
+                const int min_w = is_music ? wsc(250) : wsc(210);
+                const int min_h = is_music ? wsc(158) : wsc(190);
                 const int sl = g_widget_start_l;
                 const int st = g_widget_start_t;
                 const int sr = g_widget_start_r;
@@ -3351,6 +3963,10 @@ LRESULT CALLBACK grid_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
                     hv = 4;
                 } else if (wh == WH_MUSIC_MENU) {
                     hv = 5;
+                } else if (wh == WH_MUSIC_PREV) {
+                    hv = 6;
+                } else if (wh == WH_MUSIC_VISUAL) {
+                    hv = 7;
                 }
                 if (hv != g_music.hover) {
                     g_music.hover = hv;
@@ -3793,8 +4409,8 @@ int yd_grid_window_create(void) {
         g_list_icon_px = sc(22);
         g_title_btn_w = sc(26);
         g_collapsed_w = sc(128);
-        g_music_w = sc(300);
-        g_music_h = sc(118);
+        g_music_w = sc(330);
+        g_music_h = sc(160);
         g_hw_w = sc(272);
         g_hw_h = sc(196);
         g_stat_font_h = -sc(22);
